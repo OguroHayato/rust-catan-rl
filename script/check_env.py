@@ -86,7 +86,9 @@ def run_games(p, games, cap, seed):
 
 
 # ---------------------------------------------------------------- 4. MultiVecEnvironment
-def run_vecenv(p, num_envs=4, steps=50, seed=0):
+def run_vecenv(p, num_envs=4, min_games_per_env=2, truncate_at=300, max_steps=20000, seed=0):
+    """各環境で終局→次の局（start）を min_games_per_env 回以上通し、
+    途中の打ち切り（reset）も環境0で1回通す。Actor と同じ手順で呼ぶ。"""
     from pycatan import MultiVecEnvState
 
     rng = np.random.default_rng(seed)
@@ -99,19 +101,34 @@ def run_vecenv(p, num_envs=4, steps=50, seed=0):
     }
     for k in exp:
         assert tuple(shapes[k]) == exp[k], f"players={p} {k}: {shapes[k]} != {exp[k]}"
-    dones = 0
-    for _ in range(steps):
+    games = np.zeros(num_envs, dtype=int)
+    truncations = 0
+    winners = []
+    steps = 0
+    while games.min() < min_games_per_env:
+        assert steps < max_steps, f"players={p}: {max_steps} ステップで終わらない（games={games.tolist()}）"
         actions = [int(rng.choice(np.flatnonzero(m))) for m in envs.current_normal_legal_masks]
         envs.step(actions)
+        steps += 1
         assert envs.player_ids.max() < p
         for i in range(num_envs):
             if envs.dones[i]:
-                dones += 1
                 envs.get_history(i)
-                envs.result(i)
+                vps, winner = envs.result(i)
+                assert len(vps) == p and 0 <= winner < p
+                winners.append(int(winner))
                 envs.start(i)  # 終局後は start（Actor と同じ）
+                assert not envs.dones[i]
+                games[i] += 1
+            elif i == 0 and truncations == 0 and envs.current_step_counts[0] >= truncate_at:
+                envs.reset(0)  # 打ち切り（Actor と同じ：手番のプレイヤーに reset）
+                envs.get_history(0)
+                assert not envs.dones[0]
+                truncations += 1
     envs.close()
-    return {"players": p, "shapes": {k: list(v) for k, v in shapes.items()}, "steps": steps, "dones": dones}
+    return {"players": p, "shapes": {k: list(v) for k, v in shapes.items()}, "steps": steps,
+            "games_per_env": games.tolist(), "truncations": truncations,
+            "winner_counts": np.bincount(winners, minlength=p).tolist()}
 
 
 # ---------------------------------------------------------------- 5. Xdim のモデル
@@ -125,6 +142,18 @@ def run_model(p):
     env = pycatan.SingleEnvironment.new(format=fmt, opponents=p - 1, trade_activated=True)
     _, board, flat, normal, trade, _, _ = env.start()
     env.close()
+
+    # 開始直後だけでなく、対局の途中の観測もまとめて通す（初期配置・ダイス前・建設後など）
+    rng = np.random.default_rng(0)
+    menv = pycatan.MultiEnvironment.new(fmt, players=p, trade_activated=False)
+    obs = menv.start()
+    boards, flats, masks, step = [], [], [], 0
+    while not obs[6]:
+        if step % 50 == 0:
+            boards.append(obs[1]); flats.append(obs[2]); masks.append(obs[3])
+        obs = menv.play(obs[0], int(rng.choice(np.flatnonzero(obs[3]))))
+        step += 1
+    menv.result(); menv.export_history(); menv.close()
     config = {
         "num_players": p,
         "input_board_shape": board.shape,
@@ -144,6 +173,20 @@ def run_model(p):
         assert logits.shape == (1, config["action_dim"]), logits.shape
         assert value.shape == (1,), value.shape
         assert torch.isfinite(logits).all() and torch.isfinite(value).all()
+        # 対局の途中の観測（バッチ）
+        bb = torch.from_numpy(np.stack(boards)).float().permute(0, 3, 2, 1)
+        ff = torch.from_numpy(np.stack(flats)).float()
+        mm = torch.from_numpy(np.stack(masks))
+        with torch.no_grad():
+            lg, vv, _ = model(bb, ff)
+        n = len(boards)
+        assert lg.shape == (n, config["action_dim"]) and vv.shape == (n,), (lg.shape, vv.shape)
+        assert torch.isfinite(lg).all() and torch.isfinite(vv).all()
+        assert (vv.abs() <= 1).all()  # tanh の範囲
+        assert mm.shape == lg.shape and mm.any(dim=1).all()  # マスクと並びが同じ長さで、合法手が1つ以上
+        probs = torch.softmax(lg.masked_fill(~mm, -float("inf")), dim=1)
+        assert torch.isfinite(probs).all() and (probs[~mm] == 0).all()
+        out[cls.__name__ + "_midgame"] = {"observations": n, "game_steps": step}
         out[cls.__name__] = {
             "logits": list(logits.shape),
             "value": list(value.shape),
