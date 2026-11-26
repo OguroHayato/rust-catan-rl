@@ -1,4 +1,13 @@
 # rust-catan-rl
+
+> **About this fork**
+>
+> This repository is a fork of [nogulong/rust-catan-rl](https://github.com/nogulong/rust-catan-rl), the official implementation of R. Noguchi and T. Kaneko, "Learning integrated strategies for four-player Catan" (IEEE CoG 2026).
+>
+> It is a research fork that adds a graph observation and a Graph Transformer model alongside the original cross-dimensional (Xdim) network, aimed at agents that adapt to different player counts. The original Xdim training and evaluation are meant to keep working unchanged.
+>
+> The changes here are work in progress and are not affiliated with or endorsed by the original authors. To reproduce the paper's results, use the [original repository](https://github.com/nogulong/rust-catan-rl). Licenses are unchanged: MIT for this code ([LICENSE](LICENSE), [LICENSE.rust_catan](LICENSE.rust_catan)), GPL for JSettlers, which is referenced as a submodule and not modified.
+
 A Rust implementation for the board game Catan
 
 This is a fork of [Swynfel's rust-catan](https://github.com/Swynfel/rust-catan), enhanced with custom utilities based on our research. Most notably, you can play Catan against our powerful AI agents, which were trained entirely through end-to-end Reinforcement Learning (RL). A paper detailing our research and methodology is currently in preparation.
