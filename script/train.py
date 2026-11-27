@@ -35,6 +35,7 @@ from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_Simpl
 from pycatan.utils import load_args, save_args 
 from pycatan.train.precision import Precision, PRECISIONS
 from pycatan.train.run_info import save_run_info
+from pycatan.train.monitor import Reporter, MonitorImpl
 
 
 def sub_seed(seed, role, index=0):
@@ -93,10 +94,11 @@ class ReplayBuffer:
     
 @ray.remote
 class InferenceServer:
-    def __init__(self, learner_ref, config):
+    def __init__(self, learner_ref, config, monitor=None):
         self.learner_ref = learner_ref
         self.config = config
         self.device = torch.device(config["inference_device"])
+        self.reporter = Reporter(monitor, "inference", config.get("monitor_interval", 60.0), self.device)
         seed_process(sub_seed(config.get("seed"), "inference"))  # 行動のサンプリングとアーカイブの選択
         self.prec = Precision(config["precision"], self.device)
         self.use_amp = self.prec.enabled
@@ -341,7 +343,9 @@ class InferenceServer:
 
             # --- 推論処理 ---
             if not self.request_queue:
-                await asyncio.sleep(0.0001) 
+                with self.reporter.timed("t_idle"):
+                    await asyncio.sleep(0.0001) 
+                self.reporter.maybe_report()
                 continue
             
             collect_batch = []
@@ -349,7 +353,11 @@ class InferenceServer:
                 collect_batch.append(self.request_queue.popleft())
             
             # 推論実行
-            self._process_batch_and_respond(collect_batch)
+            with self.reporter.timed("t_compute"):
+                self._process_batch_and_respond(collect_batch)
+            self.reporter.add("batches")
+            self.reporter.add("rows", sum(req["boards"].shape[0] for req in collect_batch))
+            self.reporter.maybe_report()
             
             self.steps += 1
             
@@ -367,9 +375,10 @@ class InferenceServer:
 # 棋譜生成プロセス 決められた数棋譜を生成 → ReplayBuffer に送信
 @ray.remote
 class Actor:
-    def __init__(self, id, buffer_ref, learner_ref, inference_server_ref, config):
+    def __init__(self, id, buffer_ref, learner_ref, inference_server_ref, config, monitor=None):
         try:
             self.id = id
+            self.reporter = Reporter(monitor, f"actor:{id}", config.get("monitor_interval", 60.0))
             self.buffer_ref = buffer_ref
             self.learner_ref = learner_ref
             self.inference_server = inference_server_ref
@@ -452,13 +461,14 @@ class Actor:
                 else:
                     legal_mask = self.envs.current_normal_legal_masks
 
-                actions, log_probs, trade_infos = self._request_and_wait(
-                    self.envs.current_boards,
-                    self.envs.current_flats,
-                    legal_mask,
-                    self.envs.current_trade_legal_masks,
-                    player_models_versions[self.envs.player_ids]
-                )
+                with self.reporter.timed("t_wait"):
+                    actions, log_probs, trade_infos = self._request_and_wait(
+                        self.envs.current_boards,
+                        self.envs.current_flats,
+                        legal_mask,
+                        self.envs.current_trade_legal_masks,
+                        player_models_versions[self.envs.player_ids]
+                    )
 
                 # trajectoryに追加
                 board_buf[current_ptr] = self.envs.current_boards
@@ -472,12 +482,15 @@ class Actor:
                 trade_info_buf[current_ptr] = trade_infos
 
                 # 環境を進める
-                self.envs.step(actions)
+                with self.reporter.timed("t_env"):
+                    self.envs.step(actions)
+                self.reporter.add("decisions", NUM_ENVS)
 
                 # 各環境の終了判定
                 for env_index in range(self.config["num_envs"]):
                     if self.envs.dones[env_index]:
                         # # エピソード終了時の処理
+                        self.reporter.add("games")
                         (history_bytes, dict), _positions = self.envs.get_history(env_index)
                         vps, winner_id = self.envs.result(env_index)
                         mean_vp = sum(vps) / len(vps)
@@ -542,6 +555,7 @@ class Actor:
                         self.envs.start(env_index)
                     elif start_indices[env_index] == (current_ptr + 1) % BUFFER_SIZE:
                         # バッファが一周したらリセット
+                        self.reporter.add("truncated")
                         # エピソード終了時の処理
                         head = start_indices[env_index]
                         tail = current_ptr
@@ -633,6 +647,7 @@ class Actor:
                     self.file_count += 1
 
                 current_ptr = (current_ptr + 1) % BUFFER_SIZE
+                self.reporter.maybe_report()
         except Exception as e:
             print("Actor encountered an exception:", e)
             raise e
@@ -964,10 +979,11 @@ def _compute_targets(
 
 @ray.remote
 class Learner:
-    def __init__(self, buffer_ref, config):
+    def __init__(self, buffer_ref, config, monitor=None):
         self.buffer_ref = buffer_ref
         self.config = config
         self.device = torch.device(config["learner_device"])
+        self.reporter = Reporter(monitor, "learner", config.get("monitor_interval", 60.0), self.device)
         self.num_opponents = config["num_players"] - 1
         seed_process(sub_seed(config.get("seed"), "learner"))  # モデルの初期値とミニバッチの並び
 
@@ -1115,10 +1131,15 @@ class Learner:
         ACCEPT_ID = self.config["action_dim"] - 3
         while True:
             # Data Collection
-            batch_data = ray.get(self.buffer_ref.sample.remote(self.config["trajectory_batch_size"]))
+            with self.reporter.timed("t_wait"):
+                batch_data = ray.get(self.buffer_ref.sample.remote(self.config["trajectory_batch_size"]))
+                if not batch_data:
+                    time.sleep(1.0)
             if not batch_data:
-                time.sleep(1.0)
+                self.reporter.maybe_report()
                 continue
+            t_compute_start = time.perf_counter()
+            num_samples_in_batch = len(batch_data["lengths"]) and int(np.sum(batch_data["lengths"]))
             # print("Learner received data batch.")
 
             # --- Phase 1: Inference & Reg Policy ---
@@ -1414,6 +1435,10 @@ class Learner:
             if self.steps % 500 == 0:
                 self.save_checkpoint(f"checkpoint_{self.steps:08d}.pth")
             print(f"Learner completed step {self.steps}.")
+            self.reporter.add("t_compute", time.perf_counter() - t_compute_start)
+            self.reporter.add("updates")
+            self.reporter.add("samples", num_samples_in_batch)
+            self.reporter.maybe_report()
             max_steps = self.config.get("max_learner_steps")
             if max_steps is not None and self.steps >= max_steps:
                 self.save_checkpoint("latest_checkpoint.pth")
@@ -1479,6 +1504,9 @@ if __name__ == "__main__":
     parser.add_argument("--max_learner_steps", type=int, default=None,
                         help="learner の更新がこの回数に達したら学習を終える（既定は終わらない＝従来どおり）")
     parser.add_argument("--no_eval", action="store_true", help="Evaluator を立てない")
+    parser.add_argument("--monitor_interval", type=float, default=60.0, help="速さの計測を集計して書き出す間隔（秒）")
+    parser.add_argument("--target_learner_steps", type=int, default=160000,
+                        help="速さの計測で「学習1本にかかる日数」を見積もるときの learner のステップ数（学習は止めない）")
     parser.add_argument("--smoke", action="store_true",
                         help="試運転用の小さな設定をまとめて指定（CPU、actor 1、環境 4、数百ステップ、評価なし）。明示した引数が優先")
     parser.add_argument("--seed", type=int, default=None,
@@ -1504,6 +1532,7 @@ if __name__ == "__main__":
             "max_learner_steps": 3,
             "no_eval": True,
             "lookahead_batch_size": 256,
+            "monitor_interval": 5.0,
         }
         applied = {}
         for k, v in SMOKE_OVERRIDES.items():
@@ -1593,12 +1622,13 @@ if __name__ == "__main__":
 
     ray.init(_temp_dir=RAY_TEMP_DIR)
 
+    monitor = ray.remote(MonitorImpl).options(num_cpus=0).remote(EXP_DIR, config["monitor_interval"], config["target_learner_steps"])
     buffer = ReplayBuffer.remote(capacity=config["buffer_capacity"])
-    learner = Learner.options(num_gpus=learner_num_gpus, max_concurrency=2).remote(buffer, config)
-    inference_server = InferenceServer.options(num_gpus=inference_server_num_gpus, max_concurrency=1000).remote(learner, config)
+    learner = Learner.options(num_gpus=learner_num_gpus, max_concurrency=2).remote(buffer, config, monitor)
+    inference_server = InferenceServer.options(num_gpus=inference_server_num_gpus, max_concurrency=1000).remote(learner, config, monitor)
     ray.get(inference_server.initialize_weights.remote())
     actors = [
-        Actor.options(num_cpus=0.5, num_gpus=0).remote(i, buffer, learner, inference_server, config)
+        Actor.options(num_cpus=0.5, num_gpus=0).remote(i, buffer, learner, inference_server, config, monitor)
         for i in range(args.num_actors)
     ]
     evaluator = None if args.no_eval else Evaluator.options(num_gpus=evaluator_num_gpus).remote(learner, config)
@@ -1611,5 +1641,6 @@ if __name__ == "__main__":
         actor.run_loop.remote()
         time.sleep(3)  # スタートを少しずらす
     final_steps = ray.get(learner_loop_ref)
+    ray.get(monitor.flush.remote())  # 最後の区間の速さも書き出す
     print(f"Training finished at learner step {final_steps}. Experiment: {EXP_DIR}")
     ray.shutdown()
