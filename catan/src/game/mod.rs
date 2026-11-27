@@ -32,6 +32,8 @@ use apply::apply;
 pub struct Game {
     pub players: Vec<Box<dyn CatanPlayer>>,
     pub history: GameHistory,
+    /// 各局の種を引くための乱数。None なら従来どおり OS の乱数から引く（再現性なし）
+    seed_rng: Option<SmallRng>,
 }
 
 pub enum GameResult {
@@ -45,7 +47,16 @@ impl Game {
         Game {
             players: Vec::new(),
             history: Box::new(DetailedIdGameHistory::new()),
+            seed_rng: None,
         }
+    }
+
+    /// 種を指定した Game。setup_and_play のたびに、この種から決まる列で各局の種を引く。
+    /// 盤面の生成、手番の順、ダイスなど、エンジン側の乱数はすべて各局の種から決まる
+    pub fn with_seed(seed: u64) -> Game {
+        let mut game = Game::new();
+        game.seed_rng = Some(SmallRng::seed_from_u64(seed));
+        game
     }
 
     pub fn add_player(&mut self, player: Box<dyn CatanPlayer>) {
@@ -60,7 +71,10 @@ impl Game {
 
     pub fn setup_and_play(&mut self) -> (GameHistory, GameResult) {
         let player_count = self.players.len();
-        let seed: u64 = rand::rng().random();
+        let seed: u64 = match self.seed_rng.as_mut() {
+            Some(rng) => rng.random(),
+            None => rand::rng().random(),
+        };
         let mut rng = SmallRng::seed_from_u64(seed);
         let mut state = setup::random_default::<TricellState, SmallRng>(&mut rng, player_count as u8);
         let mut players_order: Vec<usize> = (0..player_count).collect();

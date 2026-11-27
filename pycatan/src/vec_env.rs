@@ -170,6 +170,14 @@ impl SingleVecEnvironment {
     }
 }
 
+/// 親の種と番号から子の種を作る（SplitMix64 の混ぜ方）。近い番号でも種が偏らない
+pub(crate) fn derive_seed(seed: u64, index: u64) -> u64 {
+    let mut z = seed.wrapping_add(index.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 #[pyclass]
 pub struct MultiVecEnvironment {
     envs: Vec<MultiEnvironment>,
@@ -182,8 +190,8 @@ pub struct MultiVecEnvironment {
 #[pymethods]
 impl MultiVecEnvironment {
     #[staticmethod]
-    #[pyo3(signature=(num_envs, format, players=4, trade_activated=false, trade_limit=1))]
-    fn new(num_envs: usize, format: &PyObservationFormat, players: usize, trade_activated: bool, trade_limit: u8) -> Self {
+    #[pyo3(signature=(num_envs, format, players=4, trade_activated=false, trade_limit=1, seed=None))]
+    fn new(num_envs: usize, format: &PyObservationFormat, players: usize, trade_activated: bool, trade_limit: u8, seed: Option<u64>) -> Self {
         let mut possible_actions = Vec::new();
         let player_count = (players) as u8;
         generate_possible_actions_without_state(&mut possible_actions, PlayerId::from(0u8), player_count, &layout::DEFAULT, true, true);
@@ -192,8 +200,10 @@ impl MultiVecEnvironment {
 
         let total_action_dim = possible_actions.len();
         let without_trade_action_dim = without_trade_actions.len();
-        let envs = (0..num_envs).map(|_| {
-            MultiEnvironment::new(format, players, trade_activated, trade_limit)
+        // 種を指定したときは、環境ごとに別の種を割り当てる（seed から決まる）
+        let envs = (0..num_envs).map(|i| {
+            let env_seed = seed.map(|s| derive_seed(s, i as u64));
+            MultiEnvironment::new(format, players, trade_activated, trade_limit, env_seed)
         }).collect();
         MultiVecEnvironment { 
             envs,

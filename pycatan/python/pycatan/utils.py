@@ -88,7 +88,9 @@ class SingleVecEnvState:
         
 
 class MultiVecEnvState:
-    def __init__(self, num_envs, players=4, trade_activated=False, trade_limit=1):
+    def __init__(self, num_envs, players=4, trade_activated=False, trade_limit=1, seed=None):
+        # seed: None なら従来どおり（各局の盤面は OS の乱数から）。整数なら Rust 側で
+        # 環境ごとに別の種を割り当て、盤面・手番の順・ダイスが再現できる
         self.num_envs = num_envs
         self.players = players
         self.trade_activated = trade_activated
@@ -99,6 +101,7 @@ class MultiVecEnvState:
             players=players,
             trade_activated=trade_activated,
             trade_limit=trade_limit,
+            seed=seed,
         )
         player_id, board, flat, normal_legal_mask, trade_legal_mask, position, done = self.envs.start(0)
         self.current_boards = np.zeros((num_envs, board.shape[0], board.shape[1], board.shape[2]), dtype=board.dtype)

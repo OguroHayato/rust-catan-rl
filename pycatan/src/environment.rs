@@ -210,8 +210,8 @@ pub struct MultiEnvironment {
 impl MultiEnvironment {
 
     #[staticmethod]
-    #[pyo3(signature = (format, players=3, trade_activated=false, trade_limit=1))]
-    pub(crate)fn new(format: &PyObservationFormat, players: usize, trade_activated: bool, trade_limit: u8) -> MultiEnvironment {
+    #[pyo3(signature = (format, players=3, trade_activated=false, trade_limit=1, seed=None))]
+    pub(crate)fn new(format: &PyObservationFormat, players: usize, trade_activated: bool, trade_limit: u8, seed: Option<u64>) -> MultiEnvironment {
         let format = *format;
         let mut action_senders = Vec::new();
         let mut action_receivers = Vec::new();
@@ -229,7 +229,10 @@ impl MultiEnvironment {
         let (history_sender, history_receiver) = channel();
         init_global_possible_actions(players as u8);
         let game_thread = thread::spawn(move || {
-            let mut game = Game::new();
+            let mut game = match seed {
+                Some(seed) => Game::with_seed(seed),
+                None => Game::new(),
+            };
             for (id, (action_receiver, result_sender)) in action_receivers.into_iter().zip(result_senders.into_iter()).enumerate() {
                 game.add_player(Box::new(
                     PythonPlayer::new(id as u8, format, action_receiver, observation_sender.clone(), result_sender, trade_activated, trade_limit))

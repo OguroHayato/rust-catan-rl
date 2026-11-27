@@ -5,6 +5,7 @@
     .venv/bin/python script/check_env.py games --games 100
     .venv/bin/python script/check_env.py vecenv
     .venv/bin/python script/check_env.py model
+    .venv/bin/python script/check_env.py seed           # 種の再現性（2.5 のシード）
 
 注意: Rust 側の行動の一覧（init_global_possible_actions）はプロセスごとに一度だけ、
 最初に作った環境の人数で初期化される。そのため人数ごとに別のプロセスで確認する。
@@ -131,6 +132,33 @@ def run_vecenv(p, num_envs=4, min_games_per_env=2, truncate_at=300, max_steps=20
             "winner_counts": np.bincount(winners, minlength=p).tolist()}
 
 
+# ---------------------------------------------------------------- 種の再現性
+def run_seed(p, num_envs=3, steps=400):
+    """同じ種なら盤面と対局の進み方が一致し、種が違う・指定なしなら別になる。"""
+    from pycatan import MultiVecEnvState
+
+    def play(seed):
+        rng = np.random.default_rng(0)  # 行動の選び方は固定
+        envs = MultiVecEnvState(num_envs, players=p, trade_activated=False, seed=seed)
+        first = envs.current_boards.copy()
+        flats = []
+        for _ in range(steps):
+            envs.step([int(rng.choice(np.flatnonzero(m))) for m in envs.current_normal_legal_masks])
+            flats.append(envs.current_flats.copy())
+            for i in range(num_envs):
+                if envs.dones[i]:
+                    envs.get_history(i); envs.result(i); envs.start(i)
+        envs.close()
+        return first, np.stack(flats)
+
+    a, b, c, d = play(7), play(7), play(8), play(None)
+    assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]), "同じ種で一致しない"
+    assert not np.array_equal(a[0][0], a[0][1]), "同じ VecEnv の環境どうしで盤面が同じ"
+    assert not np.array_equal(a[0], c[0]), "種が違うのに盤面が同じ"
+    assert not np.array_equal(a[0], d[0]), "種なしなのに盤面が同じ"
+    return {"players": p, "same_seed_equal": True, "different_seed_differs": True, "steps": steps}
+
+
 # ---------------------------------------------------------------- 5. Xdim のモデル
 def run_model(p):
     import torch
@@ -204,6 +232,8 @@ def _child(kind, p, args):
         return run_vecenv(p)
     if kind == "model":
         return run_model(p)
+    if kind == "seed":
+        return run_seed(p)
     raise ValueError(kind)
 
 
@@ -223,7 +253,7 @@ def _spawn(kind, p, args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["all", "games", "vecenv", "model", "_child"])
+    ap.add_argument("cmd", choices=["all", "games", "vecenv", "model", "seed", "_child"])
     ap.add_argument("--kind", default=None)
     ap.add_argument("--players", type=int, default=None)
     ap.add_argument("--games", type=int, default=100)
@@ -235,7 +265,7 @@ def main():
         print(json.dumps(_child(args.kind, args.players, args)))
         return
 
-    kinds = ["games", "vecenv", "model"] if args.cmd == "all" else [args.cmd]
+    kinds = ["games", "vecenv", "seed", "model"] if args.cmd == "all" else [args.cmd]
     ok = True
     for kind in kinds:
         print(f"== {kind}")

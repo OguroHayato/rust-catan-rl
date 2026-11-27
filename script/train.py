@@ -33,6 +33,24 @@ from pycatan import MultiVecEnvState
 from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_SimplePPO, CatanXDimModel_OmitRPV, get_board_logits_mask, TradeDecisionHandler
 from pycatan.utils import load_args, save_args 
 from pycatan.train.precision import Precision, PRECISIONS
+
+
+def sub_seed(seed, role, index=0):
+    """--seed から、役割（actor・learner など）と番号ごとに別の種を作る。seed が None なら None。"""
+    if seed is None:
+        return None
+    role_id = {"learner": 0, "inference": 1, "actor": 2, "evaluator": 3}[role]
+    ss = np.random.SeedSequence(entropy=seed, spawn_key=(role_id, index))
+    return int(ss.generate_state(1, dtype=np.uint64)[0] & ((1 << 63) - 1))
+
+
+def seed_process(seed):
+    """Python・numpy・torch の乱数を初期化する（Ray の各プロセスで呼ぶ）。None なら何もしない。"""
+    if seed is None:
+        return
+    random.seed(seed)
+    np.random.seed(seed % (2**32))
+    torch.manual_seed(seed)
     
 @ray.remote
 class ReplayBuffer:
@@ -77,6 +95,7 @@ class InferenceServer:
         self.learner_ref = learner_ref
         self.config = config
         self.device = torch.device(config["inference_device"])
+        seed_process(sub_seed(config.get("seed"), "inference"))  # 行動のサンプリングとアーカイブの選択
         self.prec = Precision(config["precision"], self.device)
         self.use_amp = self.prec.enabled
         self.use_archive = config["use_archive"]
@@ -354,12 +373,15 @@ class Actor:
             self.inference_server = inference_server_ref
             self.config = config
             self.device = torch.device(config["actor_device"])
+            actor_seed = sub_seed(config.get("seed"), "actor", id)
+            seed_process(actor_seed)  # アーカイブの相手の選択など
 
             self.envs = MultiVecEnvState(
                 num_envs=self.config["num_envs"],
                 players=self.config["num_players"],
                 trade_activated= not self.config["trade_deactivated"],
                 trade_limit=self.config["trade_limit"],
+                seed=actor_seed,  # None なら従来どおり
             )
             self.file_count = 0
             self.data_dir = os.path.join(self.config["exp_dir"], "data")
@@ -619,6 +641,8 @@ class Evaluator:
         self.learner_ref = learner_ref
         self.config = config
         self.device = torch.device(config["evaluator_device"])
+        evaluator_seed = sub_seed(config.get("seed"), "evaluator")
+        seed_process(evaluator_seed)
         self.prec = Precision(config["precision"], self.device)
         self.use_amp = self.prec.enabled
         self.trade_handler = TradeDecisionHandler(
@@ -646,6 +670,7 @@ class Evaluator:
             players=self.config["num_players"],
             trade_activated= not self.config["trade_deactivated"],
             trade_limit=self.config["trade_limit"],
+            seed=evaluator_seed,  # None なら従来どおり
         )
         # ログ設定
         self.step = 0
@@ -942,6 +967,7 @@ class Learner:
         self.config = config
         self.device = torch.device(config["learner_device"])
         self.num_opponents = config["num_players"] - 1
+        seed_process(sub_seed(config.get("seed"), "learner"))  # モデルの初期値とミニバッチの並び
 
         self.save_dir = os.path.join(self.config["exp_dir"], "checkpoints")
         self.log_path = os.path.join(self.config["exp_dir"], "train_log.csv")
@@ -1443,6 +1469,8 @@ if __name__ == "__main__":
     parser.add_argument("--lookahead_batch_size", type=int, default=4096, help="Actor先読みバッチサイズ")
     parser.add_argument("--trade_pruning_k", type=int, default=20, help="取引プルーニングのk値")
     parser.add_argument("--trade_distill_coef", type=float, default=0.0025, help="取引蒸留損失の重み")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="乱数の種。指定すると Python・numpy・torch と Rust 側の盤面・ダイスに渡る（非同期のため学習全体は完全には再現しない）")
     parser.add_argument("--precision", type=str, default="fp32", choices=PRECISIONS,
                         help="数値精度。autocast は CUDA のときだけ有効。以前の挙動は bf16（RTX 2080 Ti は bf16 非対応）")
 
