@@ -146,3 +146,4 @@ CUDA_VISIBLE_DEVICES=0,1 timeout 30m .venv/bin/python script/train.py \
 | GPU のメモリ不足（`CUDA out of memory`） | 他の人が使っていないか確認し、`--num_envs`、`--batch_size`、`--inference_batch_size` を減らす |
 | `bf16` 関係のエラー・極端に遅い | 2080 Ti は bf16 非対応。`--precision fp32`（既定）にする |
 | Ray の一時ファイルでディスクが埋まる | `~/ray_temp` に作られる。終わった実験のものは消してよい |
+| `Port(s) already in use` と出る、または JSettlers との対局が始まらず止まる | 指定したポートを他のプロセスが使っている。`--start_port` を変える（`--workers` の数だけ連番のポートを使う）。使用中のポートは `lsof -nP -iTCP:<port> -sTCP:LISTEN`（Linux なら `ss -ltnp`）で確認 |

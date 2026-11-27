@@ -6,6 +6,13 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 from pycatan.jsettlers import start_server
 
+def _port_in_use(port, host="localhost"):
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex((host, port)) == 0
+
+
 def run_worker(worker_id, port, args, gpu_id=None):
     """1つのワーカー（実験ランナー）を実行"""
     
@@ -13,8 +20,10 @@ def run_worker(worker_id, port, args, gpu_id=None):
     worker_exp_id = f"{args.id}_w{worker_id}"
     
     # run_experiment_1vs3.py をサブプロセスとして実行
+    # どのディレクトリから実行しても、同じフォルダの run_experiment_1vs3.py を使う
+    runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_experiment_1vs3.py")
     cmd = [
-        sys.executable, "run_experiment_1vs3.py",
+        sys.executable, runner,
         "--id", worker_exp_id,
         "--games", str(args.games_per_worker),
         "--port", str(port),
@@ -22,7 +31,7 @@ def run_worker(worker_id, port, args, gpu_id=None):
     ]
     
     if args.model:
-        cmd.extend(["--model", args.model])
+        cmd.extend(["--main_model", args.model])  # 受け側の引数名は --main_model
         # cmd.extend(["--blocks", str(args.blocks)])
     if args.trade:
         cmd.append("--trade")
@@ -74,6 +83,13 @@ def main():
     else:
         print("Using default device configuration (likely GPU 0 if available)")
     
+    # 使うポートが空いているか確認する。他のプロセスが使っていると、JSettlers のサーバーは
+    # 起動に失敗するのに（出力を捨てているので）気づけず、ボットが別のプロセスにつながって止まる
+    busy = [args.start_port + i for i in range(args.workers) if _port_in_use(args.start_port + i)]
+    if busy:
+        print(f"❌ Port(s) already in use: {busy}. Choose another --start_port.")
+        sys.exit(1)
+
     servers = []
     
     try:

@@ -79,7 +79,7 @@ cargo test 2>&1 | grep "test result"                                         # 2
 - 最後に `Training finished at learner step 3` と出て、`experiments/smoke_<日時>/` に `train_log.csv`（3行）、`speed_log.csv`、`run_info.json`、`checkpoints/latest_checkpoint.pth` ができればよい
 - 人数や交易を変えた確認：`--num_players 2`、`--num_players 3`、`--use_archive`、交易あり（`--trade_deactivated` を外す）、終局まで進める（`--max_episode_steps 3000`）
 
-JSettlers との対局（2.6 の 7、1局およそ1〜2分）：
+JSettlers との対局（2.6 の 7。Mac では3局で約25秒）：
 
 ```bash
 .venv/bin/python script/run_parallel_experiment.py --workers 1 --games 3 --cpu --id check7 --result_dir results
@@ -88,6 +88,8 @@ JSettlers との対局（2.6 の 7、1局およそ1〜2分）：
 - 学習済みの `pycatan/python/pycatan/main_model.onnx` と、JSettlers の SmartBot 3体が対局する（交易なし。交易ありは `--trade`）
 - `results/results_check7_all.json` に各局の勝者と点数が残る。`winner` が `TIMEOUT` でなく、点数が入っていればよい
 - 別の ONNX を使うときは `--model <path>`
+- 既定のポートは 8880 から。他のプロセスが使っていると `Port(s) already in use` で止まるので、`--start_port` を変える
+- 確認の記録（2026-11-27、Mac）：交易なし3局で学習済みモデルが2勝、交易あり2局で2勝。すべて最後まで終局
 
 ## 5. よくある失敗
 
@@ -101,3 +103,4 @@ JSettlers との対局（2.6 の 7、1局およそ1〜2分）：
 | 試運転が始まらず止まる | GPU の割り当てが 1 のままだと Ray が GPU を待ち続ける。`--smoke` を付けるか `--gpu_inference_server 0 --gpu_learner 0` |
 | 対局を自作するとき手がずれる（不正な手のエラーが大量に出る） | 終局後は `start`、打ち切りのときだけ `reset` を呼ぶ（`train.py` の Actor と同じ）。終局後に `reset` を送ると次の局に信号が残る |
 | 2〜4人を1つのプロセスで混ぜる | 対局は動くが、対局記録の行動の番号は最初に作った環境の人数で決まる（Rust 側の行動の一覧がプロセスで1回だけ作られる）。確認スクリプトは人数ごとに別プロセスで回している |
+| `Port(s) already in use` と出る、または JSettlers との対局が始まらず止まる | 指定したポートを他のプロセスが使っている。`--start_port` を変える（`--workers` の数だけ連番のポートを使う）。使用中のポートは `lsof -nP -iTCP:<port> -sTCP:LISTEN`（Linux なら `ss -ltnp`）で確認 |

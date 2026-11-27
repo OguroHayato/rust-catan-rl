@@ -198,7 +198,7 @@ def main():
                     "winner": None,
                     "winner_seat": -1,
                     "scores": {},
-                    "model": model_path_1,
+                    "model": main_model_path,  # 本家では未定義の model_path_1 を参照していた
                     "trade_logs": [],
                     "bank_trades": [0, 0, 0] # [1:4, 1:3, 1:2]
                 }
