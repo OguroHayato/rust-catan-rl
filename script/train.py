@@ -29,6 +29,7 @@ from torch.amp import GradScaler
 
 from typing import Tuple, List, Dict
 
+import pycatan  # main で pycatan.PyObservationFormat などを使う（本家では抜けていた）
 from pycatan import MultiVecEnvState
 from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_SimplePPO, CatanXDimModel_OmitRPV, get_board_logits_mask, TradeDecisionHandler
 from pycatan.utils import load_args, save_args 
@@ -1413,6 +1414,11 @@ class Learner:
             if self.steps % 500 == 0:
                 self.save_checkpoint(f"checkpoint_{self.steps:08d}.pth")
             print(f"Learner completed step {self.steps}.")
+            max_steps = self.config.get("max_learner_steps")
+            if max_steps is not None and self.steps >= max_steps:
+                self.save_checkpoint("latest_checkpoint.pth")
+                print(f"[Learner] Reached --max_learner_steps={max_steps}. Stopping.")
+                return self.steps
             
 
 
@@ -1470,12 +1476,43 @@ if __name__ == "__main__":
     parser.add_argument("--lookahead_batch_size", type=int, default=4096, help="Actor先読みバッチサイズ")
     parser.add_argument("--trade_pruning_k", type=int, default=20, help="取引プルーニングのk値")
     parser.add_argument("--trade_distill_coef", type=float, default=0.0025, help="取引蒸留損失の重み")
+    parser.add_argument("--max_learner_steps", type=int, default=None,
+                        help="learner の更新がこの回数に達したら学習を終える（既定は終わらない＝従来どおり）")
+    parser.add_argument("--no_eval", action="store_true", help="Evaluator を立てない")
+    parser.add_argument("--smoke", action="store_true",
+                        help="試運転用の小さな設定をまとめて指定（CPU、actor 1、環境 4、数百ステップ、評価なし）。明示した引数が優先")
     parser.add_argument("--seed", type=int, default=None,
                         help="乱数の種。指定すると Python・numpy・torch と Rust 側の盤面・ダイスに渡る（非同期のため学習全体は完全には再現しない）")
     parser.add_argument("--precision", type=str, default="fp32", choices=PRECISIONS,
                         help="数値精度。autocast は CUDA のときだけ有効。以前の挙動は bf16（RTX 2080 Ti は bf16 非対応）")
 
     args = parser.parse_args()
+
+    if args.smoke:
+        # 試運転の設定。コマンドラインで既定値から変えた引数はそのまま残す
+        SMOKE_OVERRIDES = {
+            "gpu_actor": 0.0, "gpu_inference_server": 0.0, "gpu_learner": 0.0, "gpu_evaluator": 0.0,
+            "num_actors": 1,
+            "num_envs": 4,
+            "inference_batch_size": 1,     # actor が1つなので、1件ずつ推論する
+            "send_interval": 2,            # 2局たまったら送る
+            "trajectory_batch_size": 1,
+            "buffer_capacity": 4,
+            "batch_size": 256,
+            "file_write_interval": 4,
+            "max_episode_steps": 300,      # 打ち切りの経路も通す（ランダムに近い方策では1局が長い）
+            "max_learner_steps": 3,
+            "no_eval": True,
+            "lookahead_batch_size": 256,
+        }
+        applied = {}
+        for k, v in SMOKE_OVERRIDES.items():
+            if getattr(args, k) == parser.get_default(k):
+                setattr(args, k, v)
+                applied[k] = v
+        if args.experiment_name is None and args.resume_dir is None:
+            args.experiment_name = f"smoke_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        print(f"[smoke] overrides: {applied}")
     
     # dummy 環境を作成してboard_shape, action_dimを取得
     fmt = pycatan.PyObservationFormat()
@@ -1564,12 +1601,15 @@ if __name__ == "__main__":
         Actor.options(num_cpus=0.5, num_gpus=0).remote(i, buffer, learner, inference_server, config)
         for i in range(args.num_actors)
     ]
-    evaluator = Evaluator.options(num_gpus=evaluator_num_gpus).remote(learner, config)
+    evaluator = None if args.no_eval else Evaluator.options(num_gpus=evaluator_num_gpus).remote(learner, config)
 
     inference_server.run_loop.remote()
     learner_loop_ref = learner.train_loop.remote()
-    evaluator.evaluate_loop.remote()
+    if evaluator is not None:
+        evaluator.evaluate_loop.remote()
     for actor in actors:
         actor.run_loop.remote()
         time.sleep(3)  # スタートを少しずらす
-    ray.get(learner_loop_ref)
+    final_steps = ray.get(learner_loop_ref)
+    print(f"Training finished at learner step {final_steps}. Experiment: {EXP_DIR}")
+    ray.shutdown()
