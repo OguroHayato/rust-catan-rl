@@ -68,10 +68,11 @@ def compile_with_tensorrt(model, device, board_shape, flat_dim, target_batch_siz
     return trt_ts_module
 
 class TradeDecisionHandler:
-    def __init__(self, config, device, use_amp=False, use_gumbel_sampling=True):
+    def __init__(self, config, device, use_amp=False, use_gumbel_sampling=True, amp_dtype=torch.bfloat16):
         self.config = config
         self.device = device
         self.use_amp = use_amp
+        self.amp_dtype = amp_dtype  # --precision に合わせる（既定は以前と同じ bfloat16）
         
         # 定数のキャッシュ
         self.SUPPOSE_TRADE_ID = self.config["action_dim"] - 1
@@ -104,7 +105,7 @@ class TradeDecisionHandler:
         trader_boards = board_batch[trader_indices]
         trader_flats = flat_batch[trader_indices].clone()
 
-        with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+        with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=self.amp_dtype):
             trader_board_feats = trade_model.encode_board(trader_boards)
 
         current_recipe_logits = trade_logits[trader_indices]
@@ -130,7 +131,7 @@ class TradeDecisionHandler:
             chunk_flats = trader_flats[batch_rel_idx]
             trade_feat = self.feat_table[target_trade_ids]
             chunk_trade_input = torch.cat([chunk_flats, trade_feat], dim=1)
-            with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+            with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=self.amp_dtype):
                 p_logits = trade_model.head_forward(chunk_board_feats, chunk_trade_input)
                 p_accept = torch.sigmoid(p_logits).squeeze(-1)
 
@@ -176,7 +177,7 @@ class TradeDecisionHandler:
         trade_feat = self.feat_table[target_trade_ids]
         chunk_trade_input = torch.cat([chunk_flats, trade_feat], dim=1)
 
-        with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+        with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=self.amp_dtype):
             p_logits = trade_model.head_forward(chunk_board_feats, chunk_trade_input)
             target_p_accept = torch.sigmoid(p_logits).squeeze(-1)
         
@@ -191,7 +192,7 @@ class TradeDecisionHandler:
         for p in range(self.num_opponents):
             target_flats_next[:, 29 + p*9] += target_deltas_hidden[:, p]
         
-        with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+        with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=self.amp_dtype):
             _, v_next, _ = policy_model(target_boards, target_flats_next)
             v_next = v_next.squeeze(-1).float()
         

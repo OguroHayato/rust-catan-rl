@@ -32,6 +32,7 @@ from typing import Tuple, List, Dict
 from pycatan import MultiVecEnvState
 from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_SimplePPO, CatanXDimModel_OmitRPV, get_board_logits_mask, TradeDecisionHandler
 from pycatan.utils import load_args, save_args 
+from pycatan.train.precision import Precision, PRECISIONS
     
 @ray.remote
 class ReplayBuffer:
@@ -76,7 +77,8 @@ class InferenceServer:
         self.learner_ref = learner_ref
         self.config = config
         self.device = torch.device(config["inference_device"])
-        self.use_amp = self.device.type == "cuda"
+        self.prec = Precision(config["precision"], self.device)
+        self.use_amp = self.prec.enabled
         self.use_archive = config["use_archive"]
 
         match config["policy_model_class"]:
@@ -121,7 +123,7 @@ class InferenceServer:
         self.steps = 0
         
         self.trade_handler = TradeDecisionHandler(
-            self.config, self.device, self.use_amp
+            self.config, self.device, self.use_amp, amp_dtype=self.prec.dtype
         )
 
     # 重みの初期ロードを行う非同期メソッド
@@ -231,7 +233,7 @@ class InferenceServer:
                     trade_model = self.archive_trade_models[self.active_slot[version]]
 
                 # 3. ベース推論 (Policy)
-                with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+                with self.prec.autocast():
                     policy_logits, v_curr, trade_logits = model(board_gpu, flat_gpu)
 
                 policy_logits = policy_logits.float()
@@ -617,9 +619,10 @@ class Evaluator:
         self.learner_ref = learner_ref
         self.config = config
         self.device = torch.device(config["evaluator_device"])
-        self.use_amp = self.device.type == "cuda"
+        self.prec = Precision(config["precision"], self.device)
+        self.use_amp = self.prec.enabled
         self.trade_handler = TradeDecisionHandler(
-            self.config, self.device, self.use_amp
+            self.config, self.device, self.use_amp, amp_dtype=self.prec.dtype
         )
 
         match config["policy_model_class"]:
@@ -711,7 +714,7 @@ class Evaluator:
         min_val = -1e9
 
         with torch.no_grad():
-            with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+            with self.prec.autocast():
                 # Flat Actionなので戻り値は logits, value の2つ想定 + trade_logits を追加
                 logits, v_curr, trade_logits = policy_model(board_gpu, flat_gpu)
         
@@ -974,9 +977,11 @@ class Learner:
 
 
     
-        self.use_amp = self.device.type == "cuda"
-        self.scaler = GradScaler(enabled=False)  # いったん無効化
-        self.trade_scaler = GradScaler(enabled=False)  # いったん無効化
+        self.prec = Precision(config["precision"], self.device)
+        self.use_amp = self.prec.enabled
+        # fp16 のときだけ有効（fp32・bf16 では以前と同じく無効）
+        self.scaler = self.prec.grad_scaler()
+        self.trade_scaler = self.prec.grad_scaler()
         self.gamma_averaging = self.config.get("gamma_averaging", 0.001)
         self.c_clip_gradient = self.config.get("c_clip_gradient", 10000.0)
         self.c_clip_neur_d = self.config.get("c_clip_neur_d", 100.0)
@@ -1056,7 +1061,7 @@ class Learner:
         network.eval() # batchnorm等をevalモードに
         
         with torch.no_grad():
-            with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+            with self.prec.autocast():
                 for i in range(0, total, batch_size):
                     b_chunk = boards_gpu[i:i+batch_size].to(dtype=torch.float32)
                     f_chunk = flats_gpu[i:i+batch_size]
@@ -1153,7 +1158,7 @@ class Learner:
                         # --- Update Step ---
                         self.trade_optimizer.zero_grad()
                         
-                        with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+                        with self.prec.autocast():
                             preds_logit = self.trade_model(b_boards, trade_input)
                             loss = F.binary_cross_entropy_with_logits(preds_logit, batch_targets)
                         
@@ -1284,7 +1289,7 @@ class Learner:
 
                     self.optimizer.zero_grad()
                     
-                    with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp, dtype=torch.bfloat16):
+                    with self.prec.autocast():
                         logits, val_pred, trade_logits = self.model(b_boards, b_flats)
                         logits = logits.float()
                         val_pred = val_pred.float()
@@ -1438,6 +1443,8 @@ if __name__ == "__main__":
     parser.add_argument("--lookahead_batch_size", type=int, default=4096, help="Actor先読みバッチサイズ")
     parser.add_argument("--trade_pruning_k", type=int, default=20, help="取引プルーニングのk値")
     parser.add_argument("--trade_distill_coef", type=float, default=0.0025, help="取引蒸留損失の重み")
+    parser.add_argument("--precision", type=str, default="fp32", choices=PRECISIONS,
+                        help="数値精度。autocast は CUDA のときだけ有効。以前の挙動は bf16（RTX 2080 Ti は bf16 非対応）")
 
     args = parser.parse_args()
     
