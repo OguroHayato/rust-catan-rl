@@ -33,6 +33,7 @@ from pycatan import MultiVecEnvState
 from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_SimplePPO, CatanXDimModel_OmitRPV, get_board_logits_mask, TradeDecisionHandler
 from pycatan.utils import load_args, save_args 
 from pycatan.train.precision import Precision, PRECISIONS
+from pycatan.train.run_info import save_run_info
 
 
 def sub_seed(seed, role, index=0):
@@ -1524,6 +1525,14 @@ if __name__ == "__main__":
         print(f"Starting new experiment: {EXP_DIR}")
         args.exp_dir = EXP_DIR
         save_args(args, os.path.join(EXP_DIR, "args.json"))
+
+    # 実験の記録（コードの版・計算機・シード）。再開のたびに別のファイルに残す
+    REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    run_info_name = "run_info.json" if not args.resume_dir else f"run_info_resume_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    run_info_path, run_info = save_run_info(EXP_DIR, REPO_DIR, vars(args), run_info_name)
+    print(f"Run info: {run_info_path} (commit {str(run_info['git'].get('commit'))[:10]}, dirty={run_info['git'].get('dirty')}, seed={args.seed}, precision={args.precision})")
+    if run_info["git"].get("dirty"):
+        print("Warning: 未コミットの変更があります。差分を git_diff*.patch に保存しました")
     
 
     actor_device = "cuda" if args.gpu_actor > 0 else "cpu"
