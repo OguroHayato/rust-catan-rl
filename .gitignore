@@ -33,3 +33,7 @@ info
 *.so
 
 
+
+# Docker（研究室サーバー）用のキャッシュと、make run の出力
+.cache/
+logs/
