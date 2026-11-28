@@ -29,7 +29,11 @@ build:
 up:
 	$(COMPOSE) up -d
 
+# JSettlers のサブモジュールは stage0-env にだけ登録されている。main で clone --recurse-submodules しても
+# 取得されないので、ここで取得する（取得済みなら何もしない）
 setup:
+	git submodule update --init --recursive
+	@test -x external/jsettlers/gradlew || (echo "external/jsettlers が空です。git switch stage0-env を確認してください"; exit 1)
 	$(COMPOSE) exec $(SVC) uv sync --frozen $(NO_TRT)
 	$(COMPOSE) exec $(SVC) maturin develop --release --uv
 
