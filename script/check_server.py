@@ -123,7 +123,12 @@ def check_python():
         if "CUDAExecutionProvider" in providers:
             try:
                 s = ort.InferenceSession(model, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
-                show("onnx model on CUDA（任意）", "CUDAExecutionProvider" in s.get_providers(), str(s.get_providers()))
+                # 任意の項目なので、使えなくても NG にしない（評価は run_bot.py で CPU に固定されている）。
+                # uv.lock の onnxruntime-gpu 1.20 は cuDNN 9 の一部（libcudnn_adv）を必要とするが、
+                # torch 2.6.0 の nvidia-cudnn-cu12 9.1 からは読み込めないことがある
+                on_cuda = "CUDAExecutionProvider" in s.get_providers()
+                show("onnx model on CUDA（任意）", True if on_cuda else None,
+                     str(s.get_providers()) + ("" if on_cuda else "（CUDA は使えない。評価は CPU なので学習には影響しない）"))
             except Exception as e:
                 show("onnx model on CUDA（任意）", None, f"使えない（評価は CPU なので学習には影響しない）: {e!r}")
     except Exception as e:
