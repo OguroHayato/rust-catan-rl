@@ -188,6 +188,31 @@ def test_relation_matrix(n):
     assert (ref == 7).any() and (ref == 11).any()
 
 
+@pytest.mark.parametrize("n,bias_mode", [(2, "shared"), (3, "per_layer"), (4, "shared"), (4, "per_layer")])
+def test_fast_attention_bias_matches_reference(n, bias_mode):
+    """学習で使う注意のバイアスの作り（固定部分を共有し、所有の部分だけ局面ごと）が、
+    R 全体を表から引く素直な作りと、値も勾配も同じになる（2026-11-30 の高速化）。"""
+    model = make_model(n, gt_bias=bias_mode)
+    g = torch.Generator().manual_seed(2)
+    with torch.no_grad():  # 初期値0のままだと差が出ないので、バイアスの表を乱数にする
+        for emb in list(model.rel_bias) + list(model.dist_bias):
+            emb.weight.copy_(torch.randn(emb.weight.shape, generator=g))
+    tokens, _ = sample_tokens(n, steps=400)
+    key_mask = torch.zeros(tokens.shape[0], 1, 1, N_TOK)
+    key_mask[:, :, :, S0 + n:S0 + 4] = -1e9
+    for i in range(len(model.rel_bias)):
+        fast = model._attention_bias(i, model.owner_relations(tokens), key_mask)
+        ref = model._attention_bias_reference(i, model.relation_matrix(tokens), key_mask)
+        torch.testing.assert_close(fast, ref, rtol=0, atol=1e-6)
+        grads = []
+        for b in (fast, ref):
+            model.zero_grad()
+            (b * torch.linspace(-1, 1, b.numel()).reshape(b.shape)).sum().backward(retain_graph=True)
+            grads.append(torch.cat([model.rel_bias[i].weight.grad.flatten(), model.dist_bias[i].weight.grad.flatten()]))
+        # 勾配は大きな和（値が1万を超える）の足す順が違うので、相対の誤差で比べる
+        torch.testing.assert_close(grads[0], grads[1], rtol=1e-4, atol=1e-4)
+
+
 def test_padding_seats_do_not_matter():
     n = 3
     model = make_model(n)

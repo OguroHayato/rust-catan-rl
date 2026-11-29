@@ -246,25 +246,34 @@ class CatanGTModel(nn.Module):
         nn.init.constant_(self.value_head.bias, math.log(1.0 / (n - 1)))
 
     # ---------------------------------------------------------------- R
-    def relation_matrix(self, tokens):
-        """R [B, 150, 150]。固定部分に、頂点・辺の持ち主の列から作る所有の関係（7〜12）を重ねる。"""
-        B = tokens.shape[0]
+    def owner_relations(self, tokens):
+        """R のうち局面ごとに変わる部分：頂点・辺と席の間の所有の関係（7〜12）。
+
+        (to_seat [B, 126, 4], from_seat [B, 4, 126])。行・列は R の [V0:S0, S0:G0] と [S0:G0, V0:S0]
+        （頂点 54 → 辺 72 の順）。持ち主でない組は 0（なし）。R のそれ以外の部分は static_relations で固定。
+        """
         seats = torch.arange(MAX_SEATS, device=tokens.device)
-        r = self.static_relations.unsqueeze(0).repeat(B, 1, 1)
-
         # 頂点 v の持ち主が席 s なら、(v→s) を開拓地 7／都市 9、(s→v) を 8／10 にする
-        v_owner = tokens[:, V0:E0, 0].long()  # [B, 54]、なし -1
-        is_city = tokens[:, V0:E0, 1].long() == 2
-        owns = v_owner.unsqueeze(-1) == seats  # [B, 54, 4]
-        v_to_s = torch.where(is_city, REL_VERTEX_OWNER_CITY, REL_VERTEX_OWNER_SETTLEMENT).unsqueeze(-1)
-        s_to_v = torch.where(is_city, REL_OWNER_VERTEX_CITY, REL_OWNER_VERTEX_SETTLEMENT).unsqueeze(-1)
-        r[:, V0:E0, S0:G0] = torch.where(owns, v_to_s, REL_NONE)
-        r[:, S0:G0, V0:E0] = torch.where(owns, s_to_v, REL_NONE).transpose(1, 2)
-
+        v_owns = tokens[:, V0:E0, 0].long().unsqueeze(-1) == seats  # [B, 54, 4]、持ち主なしは -1
+        is_city = (tokens[:, V0:E0, 1].long() == 2).unsqueeze(-1)
+        v_to_s = torch.where(v_owns, torch.where(is_city, REL_VERTEX_OWNER_CITY, REL_VERTEX_OWNER_SETTLEMENT), REL_NONE)
+        s_to_v = torch.where(v_owns, torch.where(is_city, REL_OWNER_VERTEX_CITY, REL_OWNER_VERTEX_SETTLEMENT), REL_NONE)
         # 辺 e の持ち主が席 s なら、(e→s) を 11、(s→e) を 12 にする
         e_owns = tokens[:, E0:S0, 0].long().unsqueeze(-1) == seats  # [B, 72, 4]
-        r[:, E0:S0, S0:G0] = torch.where(e_owns, REL_EDGE_OWNER_ROAD, REL_NONE)
-        r[:, S0:G0, E0:S0] = torch.where(e_owns, REL_OWNER_EDGE_ROAD, REL_NONE).transpose(1, 2)
+        e_to_s = torch.where(e_owns, REL_EDGE_OWNER_ROAD, REL_NONE)
+        s_to_e = torch.where(e_owns, REL_OWNER_EDGE_ROAD, REL_NONE)
+        to_seat = torch.cat([v_to_s, e_to_s], dim=1)  # [B, 126, 4]
+        from_seat = torch.cat([s_to_v, s_to_e], dim=1).transpose(1, 2)  # [B, 4, 126]
+        return to_seat, from_seat
+
+    def relation_matrix(self, tokens):
+        """R [B, 150, 150]（確認・テスト用）。固定部分に、所有の関係（owner_relations）を重ねる。
+        学習と推論では R 全体は作らない（_attention_bias を参照）。"""
+        B = tokens.shape[0]
+        r = self.static_relations.unsqueeze(0).repeat(B, 1, 1)
+        to_seat, from_seat = self.owner_relations(tokens)
+        r[:, V0:S0, S0:G0] = to_seat
+        r[:, S0:G0, V0:S0] = from_seat
         return r
 
     # ---------------------------------------------------------------- エンコーダ
@@ -286,8 +295,26 @@ class CatanGTModel(nn.Module):
         x_global = self.global_embed(t[:, G0:G0 + 1, :N_GLOBAL_FEATURES] / self.global_scale)
         return torch.cat([x_tile, x_vertex, x_edge, x_seat, x_global], dim=1)
 
-    def _attention_bias(self, index, relations, key_mask):
-        """[B, H, 150, 150] = rel_bias[R] + dist_bias[D] + 空きの席のマスク"""
+    def _attention_bias(self, index, owner, key_mask):
+        """[B, H, 150, 150] = rel_bias[R] + dist_bias[D] + 空きの席のマスク。
+
+        R の大部分（盤面の隣接、手番の前後、全体）と D は全局面で同じなので、その部分のバイアス [H, L, L] は
+        1回だけ表から引いて全局面で共有し、局面ごとに変わる所有の部分（[B, H, 126, 4] と [B, H, 4, 126]）だけを
+        引いて上書きする。値は _attention_bias_reference（R 全体を表から引く素直な作り）と同じ。
+        R 全体 [B, 150, 150] を表から引くと、その逆伝播（表の勾配を足し集める処理）が学習の時間の大半を占めたため
+        （docs/graph_obs_design.md 8節、script/profile_gt.py）。
+        """
+        to_seat, from_seat = owner
+        emb_r, emb_d = self.rel_bias[index], self.dist_bias[index]
+        dist = emb_d(self.distance)  # [L, L, H]
+        shared = (emb_r(self.static_relations) + dist).permute(2, 0, 1)  # [H, L, L]
+        bias = shared.unsqueeze(0).expand(to_seat.shape[0], -1, -1, -1).clone()  # [B, H, L, L]
+        bias[:, :, V0:S0, S0:G0] = (emb_r(to_seat) + dist[V0:S0, S0:G0]).permute(0, 3, 1, 2)
+        bias[:, :, S0:G0, V0:S0] = (emb_r(from_seat) + dist[S0:G0, V0:S0]).permute(0, 3, 1, 2)
+        return bias + key_mask
+
+    def _attention_bias_reference(self, index, relations, key_mask):
+        """素直な作り（テストで _attention_bias と比べる用）。relations は relation_matrix の R [B, 150, 150]。"""
         rel = self.rel_bias[index](relations).permute(0, 3, 1, 2)  # [B, H, L, L]
         dist = self.dist_bias[index](self.distance).permute(2, 0, 1).unsqueeze(0)  # [1, H, L, L]
         return rel + dist + key_mask
@@ -300,11 +327,11 @@ class CatanGTModel(nn.Module):
         valid[:, S0:G0] = tokens[:, S0:G0, 0] > 0
         key_mask = torch.zeros(valid.shape, dtype=x.dtype, device=x.device).masked_fill(~valid, -1e9)
         key_mask = key_mask[:, None, None, :]  # [B, 1, 1, L]
-        relations = self.relation_matrix(tokens)
+        owner = self.owner_relations(tokens)
 
-        shared = self._attention_bias(0, relations, key_mask) if self.shared_bias else None
+        shared = self._attention_bias(0, owner, key_mask) if self.shared_bias else None
         for i, layer in enumerate(self.layers):
-            bias = shared if self.shared_bias else self._attention_bias(i, relations, key_mask)
+            bias = shared if self.shared_bias else self._attention_bias(i, owner, key_mask)
             context = x[:, G0]  # 変調のフックに渡す（今は使わない）
             x = layer(x, bias, context)
         return self.final_ln(x)

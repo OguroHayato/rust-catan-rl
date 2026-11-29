@@ -394,3 +394,13 @@ JSettlers … pycatan/src/jsettler_state.rs が JSettlers の状態からエン�
 - 3-3 のパラメータ数の見積もり（GT-base 0.24M〜0.30M、GT-large 0.88M〜0.98M）の範囲に入った。GT-base は Xdim とほぼ同じ大きさ
 - GT-base の推論の時間の内訳（CPU、2048局面）：Transformer の層が1層あたり約1秒でほとんどを占める。R を作る・埋め込み・バイアスを作る・出力の頭は合わせて約130ms
 - **GPU での倍率は未計測**。サーバーのコンテナで `python script/bench_models.py --device cuda` を流して確かめる（段階6の下見）。Xdim の速さの計測（2.6 の 8）では推論と learner がほぼ満杯だったので、GT の倍率がそのまま1本の学習の日数に効く
+
+### 高速化：注意のバイアスの作り方（2026-11-30）
+
+- サーバーの計測で、GT-base の学習は1時間に約298回の更新（16万回で約22日、Xdim は5.9日）。learner の計算がほぼ100%で律速。fp16 にしても変わらなかった（`docs/setup_server.md` 6節）
+- Mac の CPU で `script/profile_gt.py` を流すと、学習の1回の約35%が `embedding_dense_backward`：R 全体 [B, 150, 150] を `rel_bias` の表から引いたことの逆伝播（表の勾配を局面ごと・組ごとに足し集める処理）
+- **作り方を変えた（モデルの数式は同じ）**：R のうち局面ごとに変わるのは「頂点・辺 × 席」の所有の関係（7〜12）だけ。固定の R と D のバイアス [H, 150, 150] は1回だけ表から引いて全局面で共有し、所有の部分 [B, H, 126, 4]・[B, H, 4, 126] だけを局面ごとに引いて上書きする（`CatanGTModel.owner_relations`、`_attention_bias`）
+  - 以前の作りは `_attention_bias_reference` として残し、値と勾配が一致することを `tests/test_gt_model.py::test_fast_attention_bias_matches_reference` で確かめる。`relation_matrix`（R 全体）は確認・テスト用に残す
+  - 学習済みの重み（state_dict）の形は変わらない
+- Mac の CPU（学習 64局面）：学習の1回が 177.8 → 117.9 ms（1.51倍速い）。`embedding_dense_backward` は 35% → 4.5%。GPU での効果はサーバーで測る
+
