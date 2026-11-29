@@ -226,6 +226,7 @@ make run CMD="CUDA_VISIBLE_DEVICES=1,2 timeout 2h python script/train.py --trade
 - エラーなく2時間回った（`Traceback` 0、プロセスも残らなかった）。GT の初期の価値の予測は 0.25（1/4）から始まる
 - learner の計算がほぼ100%で、更新の速さが Xdim の約 1/3.8。このままでは1本に約22日かかる
 - fp16（`bench_models.py --precisions fp32,fp16`）：Xdim は約1.7倍速くなったが、GT-base の学習の1回は 334.8 → 331.3 ms でほぼ変わらない
+- fp16 で GT の学習を1時間（`experiments/gt_notrade_speed_fp16`、最後の30分の平均）：更新 294回/時、16万回で 22.0日。fp32（298回/時、21.7日）と変わらない。`Traceback` なし
 
 **6-4. GT の学習の1回の内訳（`script/profile_gt.py`）**
 
