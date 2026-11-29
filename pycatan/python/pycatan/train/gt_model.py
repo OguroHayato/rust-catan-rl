@@ -1,0 +1,367 @@
+"""GT（Graph Transformer）のモデル（CLAUDE.md 段階4）。
+
+入出力の約束は docs/gt_model_spec.md、設計の理由は docs/graph_obs_design.md。
+テストは tests/test_gt_model.py。
+
+全体の流れ
+---------
+    tokens [B, 150, 33]（Rust の graph_observation.rs が作る整数の行列を float32 にしたもの）
+      │  _embed：トークンの種類ごとに d 次元へ埋め込む
+      ▼
+    x [B, 150, d]
+      │  エンコーダ：Pre-LN の Transformer を L 層。
+      │  注意のスコア = q·k/√d_head + rel_bias[R] + dist_bias[D]（ヘッドごと）
+      ▼
+    h [B, 150, d]（最後の LayerNorm のあと）＝ encode(tokens)
+      │  heads：行動ごとに対応するトークンから出す
+      ▼
+    logits [B, 19n+298]、win_probs [B, n]
+
+トークンの行の並び（行動の番号の並びと同じ）
+    0..19 タイル、19..73 頂点、73..145 辺、145..149 席（自分から見た相対順、0＝自分）、149 全体
+
+参考：席をトークンにして所有を関係で表す考え方と、各席の勝率を価値にする考え方は
+mcrco/catanrl-v2（DESIGN.md 1.2・1.4）を参考にした。同リポジトリはライセンスが無いので、コードは見ていない。
+関係・距離を注意のバイアスとして足す形は Graphormer（Ying et al., NeurIPS 2021）。
+"""
+
+import math
+from collections import deque
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import pycatan
+
+# ------------------------------------------------------------------ 定数
+_TOPO = pycatan.graph_topology()
+N_TOKENS = _TOPO["n_tokens"]  # 150
+N_FEATURES = _TOPO["n_features"]  # 33
+N_TILES, N_VERTICES, N_EDGES, MAX_SEATS = _TOPO["n_tiles"], _TOPO["n_vertices"], _TOPO["n_edges"], _TOPO["max_seats"]
+T0, V0, E0, S0, G0 = (_TOPO[k] for k in ("tile_offset", "vertex_offset", "edge_offset", "seat_offset", "global_offset"))
+N_BOARD = N_TILES + N_VERTICES + N_EDGES  # 145
+N_OTHER_ACTIONS = 118  # 盤面に対応しない行動（サイコロ、ターン終了、銀行交易、開発カード、捨て札、交易）
+
+# 関係 R の種類（docs/gt_model_spec.md 5節）
+REL_NONE = 0
+REL_TILE_VERTEX, REL_VERTEX_TILE = 1, 2
+REL_VERTEX_EDGE, REL_EDGE_VERTEX = 3, 4
+REL_VERTEX_VERTEX, REL_EDGE_EDGE = 5, 6
+REL_VERTEX_OWNER_SETTLEMENT, REL_OWNER_VERTEX_SETTLEMENT = 7, 8
+REL_VERTEX_OWNER_CITY, REL_OWNER_VERTEX_CITY = 9, 10
+REL_EDGE_OWNER_ROAD, REL_OWNER_EDGE_ROAD = 11, 12
+REL_NEXT_SEAT, REL_PREV_SEAT = 13, 14
+REL_GLOBAL = 15
+N_RELATIONS = 16
+
+# 距離 D の番号
+DIST_FAR = 10  # 盤面上で距離 10 以上
+DIST_SEAT_BOARD, DIST_SEAT_SEAT, DIST_GLOBAL = 11, 12, 13
+N_DISTANCES = 14
+
+# 大きさの組（docs/graph_obs_design.md 3-3）
+SIZES = {
+    "base": dict(d_model=64, n_heads=4, n_layers=4, ffn_mult=4),  # 既定。Xdim とほぼ同じパラメータ数
+    "large": dict(d_model=128, n_heads=4, n_layers=4, ffn_mult=4),
+}
+
+# 席の行（列 1..32）の正規化の定数。だいたい 0〜1 に収まるように、各量のふつうの最大値で割る
+# （列の意味は graph_observation.rs の col と docs/graph_obs_design.md 2節）
+_SEAT_SCALE = (
+    [1.0]  # 1 自分か
+    + [10.0]  # 2 公開の勝利点
+    + [20.0]  # 3 資源の合計
+    + [14.0]  # 4 使った騎士の数（騎士のカードは14枚）
+    + [15.0, 5.0, 4.0]  # 5..7 残りの駒（道・開拓地・都市）
+    + [1.0, 1.0]  # 8..9 最長交易路・最大騎士力を持っているか
+    + [25.0]  # 10 持っている開発カードの枚数
+    + [10.0]  # 11 勝利点カードを含めた勝利点
+    + [10.0] * 5  # 12..16 資源の内訳
+    + [5.0] * 5  # 17..21 使える開発カードの内訳
+    + [5.0] * 5  # 22..26 今のターンに買った開発カードの内訳
+    + [1.0] * 6  # 27..32 使える港
+)
+# 全体の行（列 0..4）：サイコロの前か、開発カードを使えるか、街道建設の残り、山札の残り、人数
+_GLOBAL_SCALE = [1.0, 1.0, 2.0, 25.0, 4.0]
+N_GLOBAL_FEATURES = len(_GLOBAL_SCALE)
+
+
+# ------------------------------------------------------------------ R・D の固定部分
+def build_distance_matrix():
+    """D [150, 150]。盤面のトークン同士は「タイル–頂点」「頂点–辺」だけをつないだグラフでの最短距離。"""
+    adj = [[] for _ in range(N_BOARD)]
+    for t, v in _TOPO["tile_vertex"]:
+        adj[T0 + t].append(V0 + v)
+        adj[V0 + v].append(T0 + t)
+    for v, e in _TOPO["vertex_edge"]:
+        adj[V0 + v].append(E0 + e)
+        adj[E0 + e].append(V0 + v)
+    d = torch.zeros(N_TOKENS, N_TOKENS, dtype=torch.long)
+    for s in range(N_BOARD):
+        dist = [-1] * N_BOARD
+        dist[s] = 0
+        queue = deque([s])
+        while queue:
+            u = queue.popleft()
+            for w in adj[u]:
+                if dist[w] < 0:
+                    dist[w] = dist[u] + 1
+                    queue.append(w)
+        d[s, :N_BOARD] = torch.tensor(dist).clamp(max=DIST_FAR)
+    d[S0:G0, :N_BOARD] = DIST_SEAT_BOARD
+    d[:N_BOARD, S0:G0] = DIST_SEAT_BOARD
+    d[S0:G0, S0:G0] = DIST_SEAT_SEAT
+    d[G0, :] = DIST_GLOBAL
+    d[:, G0] = DIST_GLOBAL
+    d.fill_diagonal_(0)
+    return d
+
+
+def build_static_relations(num_players):
+    """R の固定部分 [150, 150]：盤面の隣接（1〜6）、手番の前後（13・14）、全体（15）。"""
+    r = torch.zeros(N_TOKENS, N_TOKENS, dtype=torch.long)
+    for t, v in _TOPO["tile_vertex"]:
+        r[T0 + t, V0 + v] = REL_TILE_VERTEX
+        r[V0 + v, T0 + t] = REL_VERTEX_TILE
+    for v, e in _TOPO["vertex_edge"]:
+        r[V0 + v, E0 + e] = REL_VERTEX_EDGE
+        r[E0 + e, V0 + v] = REL_EDGE_VERTEX
+    for a, b in _TOPO["vertex_vertex"]:
+        r[V0 + a, V0 + b] = r[V0 + b, V0 + a] = REL_VERTEX_VERTEX
+    for a, b in _TOPO["edge_edge"]:
+        r[E0 + a, E0 + b] = r[E0 + b, E0 + a] = REL_EDGE_EDGE
+    for k in range(num_players):
+        r[S0 + k, S0 + (k - 1) % num_players] = REL_PREV_SEAT
+        r[S0 + k, S0 + (k + 1) % num_players] = REL_NEXT_SEAT  # 2人戦で次と前が同じなら「次」
+    r[G0, :] = REL_GLOBAL
+    r[:, G0] = REL_GLOBAL
+    r.fill_diagonal_(REL_NONE)
+    return r
+
+
+# ------------------------------------------------------------------ 部品
+class ModulationHook(nn.Module):
+    """各層に差し込む変調（FiLM など）の場所（CLAUDE.md 5.4）。今は何もしない（恒等）。
+
+    将来、人数や卓の状況 `context`（全体のトークンの表現など）から、各トークンの表現を
+    x * (1 + γ(context)) + β(context) のように変える。その中身はここに書く。
+    """
+
+    def forward(self, x, context):
+        return x
+
+
+class GTLayer(nn.Module):
+    """Pre-LN の Transformer の1層。注意のバイアス（R・D・空きの席のマスク）は外から受け取る。"""
+
+    def __init__(self, d_model, n_heads, ffn_mult):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.n_heads = n_heads
+        self.ln_attn = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.out = nn.Linear(d_model, d_model)
+        self.ln_ffn = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, ffn_mult * d_model),
+            nn.GELU(),
+            nn.Linear(ffn_mult * d_model, d_model),
+        )
+        self.modulation = ModulationHook()
+
+    def forward(self, x, attn_bias, context):
+        B, L, D = x.shape
+        H = self.n_heads
+        # [B, L, 3, H, D/H] → q, k, v それぞれ [B, H, L, D/H]
+        q, k, v = self.qkv(self.ln_attn(x)).view(B, L, 3, H, D // H).permute(2, 0, 3, 1, 4).unbind(0)
+        # スコア = q·k/√d_head + attn_bias。attn_bias は [B, H, L, L]（足し算のマスクとして渡す）
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
+        x = x + self.out(a.transpose(1, 2).reshape(B, L, D))
+        x = x + self.ffn(self.ln_ffn(x))
+        return self.modulation(x, context)
+
+
+# ------------------------------------------------------------------ モデル
+class CatanGTModel(nn.Module):
+    """GT のモデル。config のキーは docs/gt_model_spec.md 2節。
+
+    forward(tokens) -> (logits [B, 19n+298], win_probs [B, n], None)
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        n = int(config["num_players"])
+        assert 2 <= n <= MAX_SEATS
+        size = dict(SIZES[config.get("gt_size", "base")])
+        for key in size:  # 個別に上書きもできる（gt_d_model など）
+            size[key] = config.get(f"gt_{key}", size[key])
+        d, H, L = size["d_model"], size["n_heads"], size["n_layers"]
+        bias_mode = config.get("gt_bias", "shared")
+        assert bias_mode in ("shared", "per_layer")
+
+        self.num_players = n
+        self.d_model = d
+        self.n_heads = H
+        self.shared_bias = bias_mode == "shared"
+
+        # --- 埋め込み（種類ごとに別の層、同じ d 次元へ） ---
+        # 種類を表す値（資源・数字・建物・港）は埋め込み表で引き、足し合わせる
+        self.tile_resource = nn.Embedding(6, d)  # 0..4 資源、5 砂漠
+        self.tile_number = nn.Embedding(13, d)  # 0（砂漠）、2..12
+        self.tile_thief = nn.Embedding(2, d)
+        # 持ち主は「なし／自分／相手」の3通りだけを特徴量にする（どの相手かは関係 R で表す）。
+        # 相手の番号を特徴量に入れると、相手の席の並べ替えに対して同じ扱いにならない
+        self.vertex_owner = nn.Embedding(3, d)
+        self.vertex_building = nn.Embedding(3, d)  # なし、開拓地、都市
+        self.vertex_harbor = nn.Embedding(7, d)  # なし、2:1 ×5、3:1
+        self.edge_owner = nn.Embedding(3, d)
+        # 席と全体は数の特徴量なので、正規化して線形で埋め込む。席の線形層は全席で共有
+        self.seat_embed = nn.Linear(N_FEATURES - 1, d)
+        self.global_embed = nn.Linear(N_GLOBAL_FEATURES, d)
+        self.register_buffer("seat_scale", torch.tensor(_SEAT_SCALE), persistent=False)
+        self.register_buffer("global_scale", torch.tensor(_GLOBAL_SCALE), persistent=False)
+
+        # --- 関係・距離のバイアス（ヘッドごと、初期値0） ---
+        n_bias = 1 if self.shared_bias else L
+        self.rel_bias = nn.ModuleList([nn.Embedding(N_RELATIONS, H) for _ in range(n_bias)])
+        self.dist_bias = nn.ModuleList([nn.Embedding(N_DISTANCES, H) for _ in range(n_bias)])
+        for emb in list(self.rel_bias) + list(self.dist_bias):
+            nn.init.zeros_(emb.weight)
+        self.register_buffer("distance", build_distance_matrix())
+        self.register_buffer("static_relations", build_static_relations(n))
+
+        # --- エンコーダ ---
+        self.layers = nn.ModuleList([GTLayer(d, H, size["ffn_mult"]) for _ in range(L)])
+        self.final_ln = nn.LayerNorm(d)
+
+        # --- 出力の頭（docs/gt_model_spec.md 4節） ---
+        self.vertex_head = nn.Linear(d, 2)  # 開拓地・都市
+        self.edge_head = nn.Linear(d, 1)  # 道
+        self.thief_head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, 1))  # [タイル, 奪う相手の席]
+        self.other_head = nn.Sequential(nn.Linear(4 * d, d), nn.GELU(), nn.Linear(d, N_OTHER_ACTIONS))
+        # 価値：各席の勝率。初期値が 1/n になるようにする（重み0、バイアス logit(1/n)）
+        self.value_head = nn.Linear(d, 1)
+        nn.init.zeros_(self.value_head.weight)
+        nn.init.constant_(self.value_head.bias, math.log(1.0 / (n - 1)))
+
+    # ---------------------------------------------------------------- R
+    def relation_matrix(self, tokens):
+        """R [B, 150, 150]。固定部分に、頂点・辺の持ち主の列から作る所有の関係（7〜12）を重ねる。"""
+        B = tokens.shape[0]
+        seats = torch.arange(MAX_SEATS, device=tokens.device)
+        r = self.static_relations.unsqueeze(0).repeat(B, 1, 1)
+
+        # 頂点 v の持ち主が席 s なら、(v→s) を開拓地 7／都市 9、(s→v) を 8／10 にする
+        v_owner = tokens[:, V0:E0, 0].long()  # [B, 54]、なし -1
+        is_city = tokens[:, V0:E0, 1].long() == 2
+        owns = v_owner.unsqueeze(-1) == seats  # [B, 54, 4]
+        v_to_s = torch.where(is_city, REL_VERTEX_OWNER_CITY, REL_VERTEX_OWNER_SETTLEMENT).unsqueeze(-1)
+        s_to_v = torch.where(is_city, REL_OWNER_VERTEX_CITY, REL_OWNER_VERTEX_SETTLEMENT).unsqueeze(-1)
+        r[:, V0:E0, S0:G0] = torch.where(owns, v_to_s, REL_NONE)
+        r[:, S0:G0, V0:E0] = torch.where(owns, s_to_v, REL_NONE).transpose(1, 2)
+
+        # 辺 e の持ち主が席 s なら、(e→s) を 11、(s→e) を 12 にする
+        e_owns = tokens[:, E0:S0, 0].long().unsqueeze(-1) == seats  # [B, 72, 4]
+        r[:, E0:S0, S0:G0] = torch.where(e_owns, REL_EDGE_OWNER_ROAD, REL_NONE)
+        r[:, S0:G0, E0:S0] = torch.where(e_owns, REL_OWNER_EDGE_ROAD, REL_NONE).transpose(1, 2)
+        return r
+
+    # ---------------------------------------------------------------- エンコーダ
+    def _embed(self, tokens):
+        t = tokens
+
+        def owner_class(owner):  # -1 → 0（なし）、0 → 1（自分）、それ以外 → 2（相手）
+            owner = owner.long()
+            return torch.where(owner < 0, 0, torch.where(owner == 0, 1, 2))
+
+        tiles = t[:, T0:V0]
+        x_tile = (self.tile_resource(tiles[..., 0].long()) + self.tile_number(tiles[..., 1].long())
+                  + self.tile_thief(tiles[..., 2].long()))
+        verts = t[:, V0:E0]
+        x_vertex = (self.vertex_owner(owner_class(verts[..., 0])) + self.vertex_building(verts[..., 1].long())
+                    + self.vertex_harbor(verts[..., 2].long()))
+        x_edge = self.edge_owner(owner_class(t[:, E0:S0, 0]))
+        x_seat = self.seat_embed(t[:, S0:G0, 1:] / self.seat_scale)  # 列0（有効の印）はマスクに使う
+        x_global = self.global_embed(t[:, G0:G0 + 1, :N_GLOBAL_FEATURES] / self.global_scale)
+        return torch.cat([x_tile, x_vertex, x_edge, x_seat, x_global], dim=1)
+
+    def _attention_bias(self, index, relations, key_mask):
+        """[B, H, 150, 150] = rel_bias[R] + dist_bias[D] + 空きの席のマスク"""
+        rel = self.rel_bias[index](relations).permute(0, 3, 1, 2)  # [B, H, L, L]
+        dist = self.dist_bias[index](self.distance).permute(2, 0, 1).unsqueeze(0)  # [1, H, L, L]
+        return rel + dist + key_mask
+
+    def encode(self, tokens):
+        """h [B, 150, d]（最後の LayerNorm のあと）"""
+        x = self._embed(tokens)
+        # 空きの席はキーとしてマスクする（-inf ではなく大きな負の数。全部マスクされて NaN になるのを避ける）
+        valid = torch.ones(tokens.shape[0], N_TOKENS, dtype=torch.bool, device=tokens.device)
+        valid[:, S0:G0] = tokens[:, S0:G0, 0] > 0
+        key_mask = torch.zeros(valid.shape, dtype=x.dtype, device=x.device).masked_fill(~valid, -1e9)
+        key_mask = key_mask[:, None, None, :]  # [B, 1, 1, L]
+        relations = self.relation_matrix(tokens)
+
+        shared = self._attention_bias(0, relations, key_mask) if self.shared_bias else None
+        for i, layer in enumerate(self.layers):
+            bias = shared if self.shared_bias else self._attention_bias(i, relations, key_mask)
+            context = x[:, G0]  # 変調のフックに渡す（今は使わない）
+            x = layer(x, bias, context)
+        return self.final_ln(x)
+
+    # ---------------------------------------------------------------- 出力の頭
+    def heads(self, h, tokens):
+        """(logits [B, 19n+298], win_probs [B, n])。行動の並びは docs/graph_obs_design.md 4節。"""
+        n = self.num_players
+        B = h.shape[0]
+        h_tile, h_vertex, h_edge = h[:, T0:V0], h[:, V0:E0], h[:, E0:S0]
+        h_seat, h_global = h[:, S0:S0 + n], h[:, G0]
+
+        # 盗賊：タイル t × 奪う相手の席 s（s=0 は自分＝誰からも奪わない）。番号は t*n + s
+        pair = torch.cat([h_tile.unsqueeze(2).expand(B, N_TILES, n, -1),
+                          h_seat.unsqueeze(1).expand(B, N_TILES, n, -1)], dim=-1)
+        thief = self.thief_head(pair).reshape(B, N_TILES * n)
+        road = self.edge_head(h_edge).squeeze(-1)  # [B, 72]
+        build = self.vertex_head(h_vertex).reshape(B, 2 * N_VERTICES)  # 頂点ごとに開拓地・都市
+
+        # 全体の表現 g = [自分の席, 全体, 他の席の平均, 他の席の最大]。空きの席は除く
+        h_opp = h_seat[:, 1:]
+        opp_valid = (tokens[:, S0 + 1:S0 + n, 0] > 0).unsqueeze(-1)
+        opp_mean = (h_opp * opp_valid).sum(dim=1) / opp_valid.sum(dim=1).clamp(min=1)
+        opp_max = h_opp.masked_fill(~opp_valid, -1e9).amax(dim=1)
+        g = torch.cat([h_seat[:, 0], h_global, opp_mean, opp_max], dim=-1)
+        other = self.other_head(g)
+
+        logits = torch.cat([thief, road, build, other], dim=1)
+        win_probs = torch.sigmoid(self.value_head(h_seat).squeeze(-1))  # [B, n]
+        return logits, win_probs
+
+    def forward(self, tokens):
+        logits, win_probs = self.heads(self.encode(tokens), tokens)
+        return logits, win_probs, None  # 交易なし（docs/graph_obs_design.md 4節の T2）
+
+
+class GTExportWrapper(nn.Module):
+    """ONNX の書き出し用。交易のロジット（None）を除いて (logits, win_probs) を返す。"""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, tokens):
+        logits, win_probs, _ = self.model(tokens)
+        return logits, win_probs
+
+
+def export_onnx(model, filename, opset_version=17):
+    """入力名 tokens（バッチの軸は dynamic）、出力名 logits・win_probs で書き出す。"""
+    model = model.eval()
+    device = next(model.parameters()).device
+    dummy = torch.zeros(2, N_TOKENS, N_FEATURES, device=device)
+    dummy[:, S0:S0 + model.num_players, 0] = 1  # 有効な席
+    torch.onnx.export(
+        GTExportWrapper(model), (dummy,), filename,
+        input_names=["tokens"], output_names=["logits", "win_probs"],
+        dynamic_axes={"tokens": {0: "batch"}, "logits": {0: "batch"}, "win_probs": {0: "batch"}},
+        opset_version=opset_version,
+    )

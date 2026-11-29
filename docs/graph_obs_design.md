@@ -372,3 +372,17 @@ JSettlers … pycatan/src/jsettler_state.rs が JSettlers の状態からエン�
 | 価値の損失 | `F.mse_loss(val_pred.reshape(-1), b_v_tgt)` | 席0の勝率で MSE。5-2 の補助の損失は別に足す |
 | InferenceServer の `v_curr` | 交易の先読みにだけ使う | 交易なしでは使わない |
 | ログ（Mean V-prediction など） | 価値が −1〜1 | GT では 0〜1（報酬を 0.25 ずらしたため、Xdim の値と直接は比べない） |
+
+## 8. 実装したモデルの大きさと速さ（段階4、2026-11-29）
+
+`pycatan/python/pycatan/train/gt_model.py`。`script/bench_models.py` で計測（モデルだけを動かし、学習の仕組みは通さない）。
+
+| モデル | パラメータ数 | Mac の CPU：推論 2048局面 | 学習の1回 1024局面 |
+|---|---|---|---|
+| Xdim（`CatanXDimModel`、ブロック8。train.py の既定） | 241,795 | 986 ms（1倍） | 2,765 ms（1倍） |
+| GT-base（既定） | 237,747 | 2,042 ms（2.1倍） | 3,762 ms（1.4倍） |
+| GT-large | 917,619 | 3,548 ms（3.6倍） | 7,386 ms（2.7倍） |
+
+- 3-3 のパラメータ数の見積もり（GT-base 0.24M〜0.30M、GT-large 0.88M〜0.98M）の範囲に入った。GT-base は Xdim とほぼ同じ大きさ
+- GT-base の推論の時間の内訳（CPU、2048局面）：Transformer の層が1層あたり約1秒でほとんどを占める。R を作る・埋め込み・バイアスを作る・出力の頭は合わせて約130ms
+- **GPU での倍率は未計測**。サーバーのコンテナで `python script/bench_models.py --device cuda` を流して確かめる（段階6の下見）。Xdim の速さの計測（2.6 の 8）では推論と learner がほぼ満杯だったので、GT の倍率がそのまま1本の学習の日数に効く

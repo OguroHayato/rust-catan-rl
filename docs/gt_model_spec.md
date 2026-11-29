@@ -9,6 +9,8 @@
 
 モデルのファイルがまだ無いうちは、テストはすべて skip になる。
 
+**実装済み（2026-11-29）**：`pycatan/python/pycatan/train/gt_model.py`。テスト17件が通り、ONNX の出力は PyTorch と 1e-6 以内で一致。書き出しは `gt_model.export_onnx(model, path)`。
+
 ## 1. 置き場所と名前
 
 | もの | 名前 |
