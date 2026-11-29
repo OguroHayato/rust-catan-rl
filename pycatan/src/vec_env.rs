@@ -1,5 +1,6 @@
 use ndarray::Array1;
 use ndarray::Array2;
+use ndarray::Array3;
 use ndarray::Array4;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -10,7 +11,37 @@ use catan::player::{generate_possible_actions_without_state};
 use catan::state::PlayerId;
 use catan::board::layout;
 use super::{PyCatanObservation, PyObservationFormat};
+use super::graph_observation::{N_FEATURES, N_TOKENS};
 use super::environment::{SingleEnvironment, MultiEnvironment};
+
+/// 各環境の観測の盤面を1つの配列にまとめる。
+/// Xdim：(N, 幅, 高さ, 13+2×人数)、graph：(N, N_TOKENS, N_FEATURES)。終局した環境の行は0
+fn boards_to_py(py: Python, format: &PyObservationFormat, player_count: usize, results: &Array1<(bool, Option<(u8, PyCatanObservation)>)>) -> PyObject {
+    let batch_size = results.len();
+    if format.graph {
+        let mut out = Array3::<i8>::zeros((batch_size, N_TOKENS, N_FEATURES));
+        ndarray::Zip::from(out.outer_iter_mut())
+            .and(results)
+            .par_for_each(|mut row, (_, obs_opt)| {
+                if let Some((_, obs)) = obs_opt {
+                    if let Some(tokens) = &obs.tokens {
+                        row.assign(tokens);
+                    }
+                }
+            });
+        out.into_pyarray(py).into()
+    } else {
+        let mut out = Array4::<i8>::zeros((batch_size, format.width, format.height, 13 + 2 * player_count));
+        ndarray::Zip::from(out.outer_iter_mut())
+            .and(results)
+            .par_for_each(|mut board, (_, obs_opt)| {
+                if let Some((_, obs)) = obs_opt {
+                    board.assign(&obs.board);
+                }
+            });
+        out.into_pyarray(py).into()
+    }
+}
 
 #[pyclass]
 pub struct SingleVecEnvironment {
@@ -63,7 +94,6 @@ impl SingleVecEnvironment {
 
         let batch_size = self.envs.len();
 
-        let mut out_boards = Array4::<i8>::zeros((batch_size, self.format.width,self.format.height, 13 + 2 * self.player_count));
         let mut out_flats = Array2::<i8>::zeros((batch_size, 29+self.player_count*10));
         let mut out_hidden = Array2::<i8>::zeros((batch_size, (self.player_count - 1)*29));
         let mut out_normal_masks = Array2::<bool>::default((batch_size, self.normal_action_dim));
@@ -73,17 +103,18 @@ impl SingleVecEnvironment {
 
         let results_arr = Array1::from_vec(results);
 
-        ndarray::Zip::from(out_boards.outer_iter_mut())
-            .and(out_flats.outer_iter_mut())
+        // 盤面（graph のときはトークンの行列）は形が形式によって違うので、別に集める
+        let py_boards = boards_to_py(py, &self.format, self.player_count, &results_arr);
+
+        ndarray::Zip::from(out_flats.outer_iter_mut())
             .and(out_hidden.outer_iter_mut())
             .and(out_normal_masks.outer_iter_mut())
             .and(out_trade_masks.outer_iter_mut())
             .and(&results_arr)
-            .par_for_each(|mut board, mut flat, mut hidden, mut normal_mask, mut trade_mask, res| {
+            .par_for_each(|mut flat, mut hidden, mut normal_mask, mut trade_mask, res| {
                 let (_, obs_opt) = res;
                 
                 if let Some((_, obs)) = obs_opt {
-                    board.assign(&obs.board);
                     flat.assign(&obs.flat);
                     normal_mask.assign(&obs.normal_actions);
                     trade_mask.assign(&obs.trade_actions);
@@ -128,9 +159,9 @@ impl SingleVecEnvironment {
         };
 
         let tup = if self.format.include_hidden {
-            PyTuple::new(py, &[py_ids, out_boards.into_pyarray(py).into(), out_flats.into_pyarray(py).into(), py_hidden, out_normal_masks.into_pyarray(py).into(), out_trade_masks.into_pyarray(py).into(), py_pos, py_dones])?
+            PyTuple::new(py, &[py_ids, py_boards.clone_ref(py), out_flats.into_pyarray(py).into(), py_hidden, out_normal_masks.into_pyarray(py).into(), out_trade_masks.into_pyarray(py).into(), py_pos, py_dones])?
         } else {
-            PyTuple::new(py, &[py_ids, out_boards.into_pyarray(py).into(), out_flats.into_pyarray(py).into(), out_normal_masks.into_pyarray(py).into(), out_trade_masks.into_pyarray(py).into(), py_pos, py_dones])?
+            PyTuple::new(py, &[py_ids, py_boards.clone_ref(py), out_flats.into_pyarray(py).into(), out_normal_masks.into_pyarray(py).into(), out_trade_masks.into_pyarray(py).into(), py_pos, py_dones])?
         };
         Ok(tup.into())
     }
@@ -232,7 +263,6 @@ impl MultiVecEnvironment {
 
         let batch_size = self.envs.len();
 
-        let mut out_boards = Array4::<i8>::zeros((batch_size, self.format.width,self.format.height, 13 + 2 * self.player_count));
         let mut out_flats = Array2::<i8>::zeros((batch_size, 29+self.player_count*10));
         let mut out_hidden = Array2::<i8>::zeros((batch_size, (self.player_count - 1)*29));
         let mut out_normal_masks = Array2::<bool>::default((batch_size, self.normal_action_dim));
@@ -242,17 +272,18 @@ impl MultiVecEnvironment {
 
         let results_arr = Array1::from_vec(results);
 
-        ndarray::Zip::from(out_boards.outer_iter_mut())
-            .and(out_flats.outer_iter_mut())
+        // 盤面（graph のときはトークンの行列）は形が形式によって違うので、別に集める
+        let py_boards = boards_to_py(py, &self.format, self.player_count, &results_arr);
+
+        ndarray::Zip::from(out_flats.outer_iter_mut())
             .and(out_hidden.outer_iter_mut())
             .and(out_normal_masks.outer_iter_mut())
             .and(out_trade_masks.outer_iter_mut())
             .and(&results_arr)
-            .par_for_each(|mut board, mut flat, mut hidden, mut normal_mask, mut trade_mask, res| {
+            .par_for_each(|mut flat, mut hidden, mut normal_mask, mut trade_mask, res| {
                 let (_, obs_opt) = res;
                 
                 if let Some((_, obs)) = obs_opt {
-                    board.assign(&obs.board);
                     flat.assign(&obs.flat);
                     normal_mask.assign(&obs.normal_actions);
                     trade_mask.assign(&obs.trade_actions);
@@ -296,9 +327,9 @@ impl MultiVecEnvironment {
         };
 
         let tup = if self.format.include_hidden {
-            PyTuple::new(py, &[py_ids, out_boards.into_pyarray(py).into(), out_flats.into_pyarray(py).into(), py_hidden, out_normal_masks.into_pyarray(py).into(), out_trade_masks.into_pyarray(py).into(), py_pos, py_dones])?
+            PyTuple::new(py, &[py_ids, py_boards.clone_ref(py), out_flats.into_pyarray(py).into(), py_hidden, out_normal_masks.into_pyarray(py).into(), out_trade_masks.into_pyarray(py).into(), py_pos, py_dones])?
         } else {
-            PyTuple::new(py, &[py_ids, out_boards.into_pyarray(py).into(), out_flats.into_pyarray(py).into(), out_normal_masks.into_pyarray(py).into(), out_trade_masks.into_pyarray(py).into(), py_pos, py_dones])?
+            PyTuple::new(py, &[py_ids, py_boards.clone_ref(py), out_flats.into_pyarray(py).into(), out_normal_masks.into_pyarray(py).into(), out_trade_masks.into_pyarray(py).into(), py_pos, py_dones])?
         };
         Ok(tup.into())
     }

@@ -16,7 +16,7 @@ class SingleVecEnvState:
             trade_limit=trade_limit,
         )
         player_id, board, flat, normal_legal_mask, trade_legal_mask, position, done = self.envs.start(0)
-        self.current_boards = np.zeros((num_envs, board.shape[0], board.shape[1], board.shape[2]), dtype=board.dtype)
+        self.current_boards = np.zeros((num_envs, *board.shape), dtype=board.dtype)
         self.current_flats = np.zeros((num_envs, flat.shape[0]), dtype=flat.dtype)
         self.current_normal_legal_masks = np.zeros((num_envs, normal_legal_mask.shape[0]), dtype=normal_legal_mask.dtype)
         self.current_trade_legal_masks = np.zeros((num_envs, trade_legal_mask.shape[0]), dtype=trade_legal_mask.dtype)
@@ -88,23 +88,28 @@ class SingleVecEnvState:
         
 
 class MultiVecEnvState:
-    def __init__(self, num_envs, players=4, trade_activated=False, trade_limit=1, seed=None):
+    def __init__(self, num_envs, players=4, trade_activated=False, trade_limit=1, seed=None, obs_format="xdim"):
         # seed: None なら従来どおり（各局の盤面は OS の乱数から）。整数なら Rust 側で
         # 環境ごとに別の種を割り当て、盤面・手番の順・ダイスが再現できる
+        # obs_format: "xdim"（従来の盤面 (幅, 高さ, チャンネル)）か "graph"（GT 用のトークンの行列
+        # (150, 33)。docs/graph_obs_design.md）。graph のとき current_boards にトークンの行列が入る
+        if obs_format not in ("xdim", "graph"):
+            raise ValueError(f"obs_format must be 'xdim' or 'graph', got {obs_format!r}")
+        self.obs_format = obs_format
         self.num_envs = num_envs
         self.players = players
         self.trade_activated = trade_activated
         self.trade_limit = trade_limit
         self.envs = _pycatan.MultiVecEnvironment.new(
             num_envs,
-            _pycatan.PyObservationFormat(),
+            _pycatan.PyObservationFormat(graph=(obs_format == "graph")),
             players=players,
             trade_activated=trade_activated,
             trade_limit=trade_limit,
             seed=seed,
         )
         player_id, board, flat, normal_legal_mask, trade_legal_mask, position, done = self.envs.start(0)
-        self.current_boards = np.zeros((num_envs, board.shape[0], board.shape[1], board.shape[2]), dtype=board.dtype)
+        self.current_boards = np.zeros((num_envs, *board.shape), dtype=board.dtype)
         self.current_flats = np.zeros((num_envs, flat.shape[0]), dtype=flat.dtype)
         self.current_normal_legal_masks = np.zeros((num_envs, normal_legal_mask.shape[0]), dtype=normal_legal_mask.dtype)
         self.current_trade_legal_masks = np.zeros((num_envs, trade_legal_mask.shape[0]), dtype=trade_legal_mask.dtype)

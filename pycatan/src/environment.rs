@@ -32,7 +32,7 @@ pub fn to_py_tuple(py: Python, hidden_state: bool, observation: Option<(u8, PyCa
                 id.into_py_any(py).unwrap(),
 
                 // ndarray -> PyArray -> PyObject
-                observation.board.into_pyarray(py).into(),
+                match observation.tokens { Some(t) => t.into_pyarray(py).into(), None => observation.board.into_pyarray(py).into() },
                 observation.flat.into_pyarray(py).into(),
                 observation.hidden.unwrap().into_pyarray(py).into(),
                 observation.normal_actions.into_pyarray(py).into(),
@@ -43,7 +43,7 @@ pub fn to_py_tuple(py: Python, hidden_state: bool, observation: Option<(u8, PyCa
         } else {
             vec![
                 id.into_py_any(py).unwrap(),
-                observation.board.into_pyarray(py).into(),
+                match observation.tokens { Some(t) => t.into_pyarray(py).into(), None => observation.board.into_pyarray(py).into() },
                 observation.flat.into_pyarray(py).into(),
                 observation.normal_actions.into_pyarray(py).into(),
                 observation.trade_actions.into_pyarray(py).into(),

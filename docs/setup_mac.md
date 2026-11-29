@@ -60,7 +60,7 @@ cargo test 2>&1 | grep "test result"                                         # 2
 .venv/bin/python script/check_env.py all --games 100                         # 3〜5 と種の再現性
 ```
 
-`check_env.py all` は、2・3・4人それぞれについて次を確認し、12行すべて `ok` なら通過（約20秒）：
+`check_env.py all` は、2・3・4人それぞれについて次を確認し、15行すべて `ok` なら通過（約30秒）：
 
 | 項目 | 内容 |
 |---|---|
@@ -68,6 +68,7 @@ cargo test 2>&1 | grep "test result"                                         # 2
 | vecenv（2.6 の 4） | `MultiVecEnvState` で観測の形（4人なら盤面 21×11×21、ベクトル 69、行動 374）、終局→次の局（`start`）、打ち切り（`reset`） |
 | seed | 同じ種なら対局が一致し、違う種・種なしなら別の対局になる |
 | model（2.6 の 5） | Xdim のモデルに開始直後と対局の途中の観測を通し、ロジット・価値の形と範囲、合法手のマスクとの対応 |
+| graph | GT 用の観測（トークンの行列 150×33）。同じ種の xdim の環境と並べて同じ手を送り、終局・打ち切りを通してもずれないこと、隣接表の数（docs/graph_obs_design.md） |
 
 試運転（2.6 の 6、約20〜30秒）：
 

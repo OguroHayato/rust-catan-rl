@@ -12,6 +12,9 @@
 //! コードは参照していない（同リポジトリはライセンスが無い）。
 
 use ndarray::Array2;
+use numpy::IntoPyArray;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use catan::board::utils::topology::Topology;
 use catan::board::Layout;
@@ -240,6 +243,39 @@ pub fn graph_topology(layout: &Layout) -> GraphTopology {
         }
     }
     GraphTopology { tile_vertex, vertex_edge, vertex_vertex, edge_edge }
+}
+
+/// Python から呼ぶ：盤面の隣接表と、トークンの行の並びの定数を返す（学習の最初に1回だけ）。
+/// 隣接表は (組の数, 2) の int64 の配列。番号はタイル・頂点・辺それぞれの中での番号
+#[pyfunction]
+#[pyo3(name = "graph_topology")]
+pub fn graph_topology_py(py: Python) -> PyResult<PyObject> {
+    let topo = graph_topology(&catan::board::layout::DEFAULT);
+    let to_array = |pairs: &Vec<(usize, usize)>| {
+        let mut a = Array2::<i64>::zeros((pairs.len(), 2));
+        for (i, &(x, y)) in pairs.iter().enumerate() {
+            a[(i, 0)] = x as i64;
+            a[(i, 1)] = y as i64;
+        }
+        a
+    };
+    let d = PyDict::new(py);
+    d.set_item("tile_vertex", to_array(&topo.tile_vertex).into_pyarray(py))?;
+    d.set_item("vertex_edge", to_array(&topo.vertex_edge).into_pyarray(py))?;
+    d.set_item("vertex_vertex", to_array(&topo.vertex_vertex).into_pyarray(py))?;
+    d.set_item("edge_edge", to_array(&topo.edge_edge).into_pyarray(py))?;
+    d.set_item("n_tiles", N_TILES)?;
+    d.set_item("n_vertices", N_VERTICES)?;
+    d.set_item("n_edges", N_EDGES)?;
+    d.set_item("max_seats", MAX_SEATS)?;
+    d.set_item("tile_offset", TILE_OFFSET)?;
+    d.set_item("vertex_offset", VERTEX_OFFSET)?;
+    d.set_item("edge_offset", EDGE_OFFSET)?;
+    d.set_item("seat_offset", SEAT_OFFSET)?;
+    d.set_item("global_offset", GLOBAL_OFFSET)?;
+    d.set_item("n_tokens", N_TOKENS)?;
+    d.set_item("n_features", N_FEATURES)?;
+    Ok(d.into_any().unbind())
 }
 
 #[cfg(test)]

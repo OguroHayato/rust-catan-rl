@@ -33,5 +33,6 @@ fn _pycatan(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(environment::generate_board_mask, m)?)?;
     m.add_function(wrap_pyfunction!(environment::get_trade_table, m)?)?;
     m.add_class::<TerminalEnvironment>()?;
+    m.add_function(wrap_pyfunction!(graph_observation::graph_topology_py, m)?)?;
     Ok(())
 }

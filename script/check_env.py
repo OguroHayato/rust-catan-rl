@@ -6,6 +6,7 @@
     .venv/bin/python script/check_env.py vecenv
     .venv/bin/python script/check_env.py model
     .venv/bin/python script/check_env.py seed           # 種の再現性（2.5 のシード）
+    .venv/bin/python script/check_env.py graph          # GT 用の観測（docs/graph_obs_design.md）
 
 注意: Rust 側の行動の一覧（init_global_possible_actions）はプロセスごとに一度だけ、
 最初に作った環境の人数で初期化される。そのため人数ごとに別のプロセスで確認する。
@@ -132,6 +133,70 @@ def run_vecenv(p, num_envs=4, min_games_per_env=2, truncate_at=300, max_steps=20
             "winner_counts": np.bincount(winners, minlength=p).tolist()}
 
 
+# ---------------------------------------------------------------- GT 用の観測（graph）
+def run_graph(p, num_envs=4, min_games_per_env=2, truncate_at=300, max_steps=20000, seed=0):
+    """同じ種の xdim と graph の環境に同じ手を送り、終局→start・打ち切り→reset を通しても
+    2つの環境がずれないこと（合法手・ベクトル・手番が一致）と、トークンの行列の形と中身を確かめる。
+    値の1つ1つが Xdim の観測と一致することは Rust のテスト（graph_observation.rs）で確かめている。"""
+    import pycatan
+    from pycatan import MultiVecEnvState
+
+    topo = pycatan.graph_topology()
+    n_tok, n_feat = topo["n_tokens"], topo["n_features"]
+    v0, e0, s0, g0 = topo["vertex_offset"], topo["edge_offset"], topo["seat_offset"], topo["global_offset"]
+    sizes = {k: topo[k].shape[0] for k in ("tile_vertex", "vertex_edge", "vertex_vertex", "edge_edge")}
+    assert sizes == {"tile_vertex": 114, "vertex_edge": 144, "vertex_vertex": 72, "edge_edge": 126}, sizes
+
+    rng = np.random.default_rng(seed)
+    gx = MultiVecEnvState(num_envs, players=p, trade_activated=False, seed=seed + 1)
+    gg = MultiVecEnvState(num_envs, players=p, trade_activated=False, seed=seed + 1, obs_format="graph")
+    assert gg.current_boards.shape[1:] == (n_tok, n_feat) and gg.current_boards.dtype == np.int8
+
+    def same():
+        assert (gx.current_normal_legal_masks == gg.current_normal_legal_masks).all(), "合法手がずれた"
+        assert (gx.current_flats == gg.current_flats).all(), "ベクトルがずれた"
+        assert (gx.player_ids == gg.player_ids).all() and (gx.dones == gg.dones).all()
+
+    def check_tokens(i):
+        t = gg.current_boards[i]
+        seats = t[s0:s0 + 4]
+        assert seats[:, 0].sum() == p and (seats[p:] == 0).all(), "席の有効の印"
+        assert t[g0, 4] == p, "全体の行の人数"
+        owners = np.concatenate([t[v0:e0, 0], t[e0:s0, 0]])
+        assert owners.min() >= -1 and owners.max() < p, "持ち主の相対の席"
+
+    same()
+    games = np.zeros(num_envs, dtype=int)
+    truncations = 0
+    steps = 0
+    max_owned = 0
+    while games.min() < min_games_per_env:
+        assert steps < max_steps, f"players={p}: {max_steps} ステップで終わらない"
+        actions = [int(rng.choice(np.flatnonzero(m))) for m in gx.current_normal_legal_masks]
+        gx.step(actions)
+        gg.step(actions)
+        steps += 1
+        same()
+        for i in range(num_envs):
+            if gg.dones[i]:
+                assert (gg.current_boards[i] == 0).all(), "終局した環境の行は0"
+                gx.result(i), gg.result(i)
+                gx.start(i)
+                gg.start(i)
+                games[i] += 1
+            elif i == 0 and truncations == 0 and gg.current_step_counts[0] >= truncate_at:
+                gx.reset(0)
+                gg.reset(0)
+                truncations += 1
+            check_tokens(i)
+            max_owned = max(max_owned, int((gg.current_boards[i, v0:e0, 0] >= 0).sum()))
+        same()
+    gx.close()
+    gg.close()
+    return {"players": p, "tokens": [n_tok, n_feat], "steps": steps, "games_per_env": games.tolist(),
+            "truncations": truncations, "max_owned_vertices": max_owned}
+
+
 # ---------------------------------------------------------------- 種の再現性
 def run_seed(p, num_envs=3, steps=400):
     """同じ種なら盤面と対局の進み方が一致し、種が違う・指定なしなら別になる。"""
@@ -234,6 +299,8 @@ def _child(kind, p, args):
         return run_model(p)
     if kind == "seed":
         return run_seed(p)
+    if kind == "graph":
+        return run_graph(p)
     raise ValueError(kind)
 
 
@@ -253,7 +320,7 @@ def _spawn(kind, p, args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["all", "games", "vecenv", "model", "seed", "_child"])
+    ap.add_argument("cmd", choices=["all", "games", "vecenv", "model", "seed", "graph", "_child"])
     ap.add_argument("--kind", default=None)
     ap.add_argument("--players", type=int, default=None)
     ap.add_argument("--games", type=int, default=100)
@@ -265,7 +332,7 @@ def main():
         print(json.dumps(_child(args.kind, args.players, args)))
         return
 
-    kinds = ["games", "vecenv", "seed", "model"] if args.cmd == "all" else [args.cmd]
+    kinds = ["games", "vecenv", "seed", "model", "graph"] if args.cmd == "all" else [args.cmd]
     ok = True
     for kind in kinds:
         print(f"== {kind}")

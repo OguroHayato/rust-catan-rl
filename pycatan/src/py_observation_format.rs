@@ -10,6 +10,8 @@ pub struct PyObservationFormat {
     pub height: usize,
     pub use_python_state: bool,
     pub include_hidden: bool,
+    /// true なら GT 用のトークンの行列（graph_observation.rs）を、盤面の位置に返す
+    pub graph: bool,
 }
 
 impl PyObservationFormat {
@@ -23,12 +25,13 @@ impl PyObservationFormat {
 impl PyObservationFormat {
 
     #[new]
-    #[pyo3(signature = (half_width=10, half_height=5, use_python_state=false, include_hidden=false))]
+    #[pyo3(signature = (half_width=10, half_height=5, use_python_state=false, include_hidden=false, graph=false))]
     pub fn new(
         half_width: usize,
         half_height: usize,
         use_python_state: bool,
-        include_hidden: bool
+        include_hidden: bool,
+        graph: bool,
     ) -> Self {
         PyObservationFormat {
             half_width,
@@ -37,7 +40,13 @@ impl PyObservationFormat {
             height: 2*half_height+1,
             use_python_state,
             include_hidden,
+            graph,
         }
+    }
+
+    #[getter]
+    fn graph(&self) -> bool {
+        self.graph
     }
 }
 
@@ -51,6 +60,7 @@ impl Default for PyObservationFormat {
             height: 2 * 5 + 1,
             use_python_state: false,
             include_hidden: false,
+            graph: false,
         }
     }
 }

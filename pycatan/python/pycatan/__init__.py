@@ -11,6 +11,7 @@ from ._pycatan import (
     get_turn_observations_parallel,
     generate_board_mask,
     get_trade_table, 
+    graph_topology,
 )
 from .inference import OnnxInfer, OnnxInfer_TradeExpector
 from .utils import SingleVecEnvState, MultiVecEnvState, TradeDecisionHandler_onnx

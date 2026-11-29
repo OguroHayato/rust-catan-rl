@@ -340,6 +340,13 @@ JSettlers … pycatan/src/jsettler_state.rs が JSettlers の状態からエン�
 
 観測の受け渡しは、**今の `boards` の枠にトークンの行列を入れる**案を基本にする。こうすると、バッファ・ReplayBuffer・データの連結は形が変わるだけで、コードはほぼそのまま使える。
 
+**段階3で確定したこと（2026-11-29）**：
+- `PyObservationFormat(graph=True)` のとき、環境は盤面の位置（`board`）にトークンの行列 `int8[150, 33]` を返す。vec_env では `(N, 150, 33)`
+- ベクトル（`flats`）は graph のときも今と同じものを返す（GT は使わない。形を変えずに済むため）
+- Python では `MultiVecEnvState(..., obs_format="graph")`。`current_boards` にトークンの行列が入る
+- 隣接表と行の並びの定数は `pycatan.graph_topology()`（dict。隣接表は `(組の数, 2)` の int64）
+- 対局記録から観測を作り直す関数（`get_turn_observation` など）と JSettlers の観測は、まだ Xdim だけ（段階5で対応）
+
 | 場所 | 変えること | 段階 |
 |---|---|---|
 | `pycatan/src/py_catan_observation.rs` | トークンの行列 `int8[150, 33]` を作る関数を足す（今の盤面・ベクトルの関数は残す） | 3 |
