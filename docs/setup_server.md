@@ -10,7 +10,7 @@
 | `docker/compose.yml` | リポジトリ全体を `/work` にマウント、GPU をすべて見せる、`/dev/shm` を 16GB（Ray 用） |
 | `Makefile`（直下） | `make init`・`setup`・`in`・`check`・`run`・`ps`・`stop`・`down` |
 
-この手順はまだサーバーで通していない（2026-11-28 時点）。詰まったら、推測で回避策を重ねず、エラーの全文を残して相談する。
+1〜5 は 2026-11-28〜29 にサーバーで通した（結果は各節）。詰まったら、推測で回避策を重ねず、エラーの全文を残して相談する。
 
 ## 0. 全体の流れ
 
@@ -19,6 +19,7 @@
 3. 確認（CLAUDE.md 2.6 の 1〜7。Mac と同じ）
 4. Xdim の交易なしを1〜2時間回して速さを測り、1本の学習にかかる日数を見積もる（2.6 の 8）
 5. 3人戦の短い学習（2.6 の 9）
+6. GT の速さの計測と学習（CLAUDE.md 段階6）
 
 ## 1. 前提の確認（済み）
 
@@ -33,6 +34,7 @@
 
 - 他の人の GPU の使い方は `nvidia-smi` の下の表（Processes）か、netdata のページ（要 VPN）で見る
 - GPU は4枚とも、日数の制限なく使ってよい見込み（2026-11-28 時点の認識。正式な決まりは未確認）。使う前に、他の人が使っていないかは毎回確認する
+- 2026-11-29〜12-10 は、他の人のために **GPU 0 を空けておく**予定。`CUDA_VISIBLE_DEVICES` は 1・2・3 から選ぶ
 - 2080 Ti（compute capability 7.5）は **bf16 非対応**。精度は既定の `--precision fp32` のままにする
 
 ## 2. 取得、イメージ、仮想環境
@@ -142,6 +144,20 @@ make run CMD="CUDA_VISIBLE_DEVICES=0,1 timeout 2h python script/train.py --trade
 - `bottleneck` の意味：`learner`（更新が追いつかない）、`inference`（推論の計算が足りない）、`inference_latency`（バッチが小さい・往復の遅れ）、`actor`（環境を進める CPU が足りない）。`actor` なら `--num_actors` を増やす、`learner` なら learner の GPU やバッチを見直す、など
 - **要確認**：CLAUDE.md の「1本の学習（16万ステップ）」を learner の更新回数として見積もっている（`--target_learner_steps 160000`）。違う意味なら `--target_learner_steps` を変える（学習は止まらない。見積もりにだけ使う）
 
+**結果（2026-11-28、`experiments/xdim_notrade_speed`、GPU 0・1、actor 24、seed 1）**：最後の30分の平均
+
+| 項目 | 値 |
+|---|---|
+| 1秒あたりの手 | 11,691 |
+| 1時間あたりの対局 | 69,360 |
+| 1時間あたりの learner の更新 | 1,135（2時間で 2,028 回） |
+| 16万回の更新にかかる日数 | **約5.9日** |
+| GPU のメモリの最大 | learner 1.35GB、推論 0.36GB（11GB のうち） |
+| `bottleneck` | 最初は `inference`、後半は `learner`（推論の計算の割合 0.96、learner の計算の割合 0.62。どちらもほぼ満杯） |
+
+- `timeout` で止めたとき、ログの最後に Ray の `SIGTERM received` のスタックトレースと `timeout: the monitored command dumped core` が出るが、想定どおり。プロセスは残らなかった（`make ps` が空、GPU も空）
+- ディスク：対局の記録（`data/`）が1本で 10〜20GB 増える見込み（Mac の試運転の記録からの概算。`du -sh experiments/<名前>/data` で確かめる）
+
 ## 5. 3人戦の短い学習（2.6 の 9）
 
 ```bash
@@ -150,13 +166,46 @@ make run CMD="CUDA_VISIBLE_DEVICES=0,1 timeout 30m python script/train.py --trad
 
 - Mac では 2・3・4人戦（アーカイブあり・なし）の試運転が通っている
 - `experiments/xdim_notrade_p3_short/train_log.csv` に行が増え続け、エラーで止まらなければよい
+- 結果（2026-11-29）：30分で learner の更新 302 回、`Traceback` なし
 
-## 6. 片付け
+## 6. GT の速さの計測と学習（CLAUDE.md 段階6）
+
+GT の経路は `--model_type gt` で選ぶ（観測は自動で `graph` になる。`--trade_deactivated` が必要）。大きさは `--gt_size base`（既定、Xdim とほぼ同じパラメータ数）か `large`。報酬は `--gt_reward xdim`（既定、Xdim と同じ学習の信号）か `win`。詳しくは [graph_obs_design.md](graph_obs_design.md)。
+
+**6-1. 取得とビルドし直し**（Rust のコードが変わったので、`make setup` が必要）
+
+```bash
+git pull
+make setup
+```
+
+**6-2. モデル単体の速さ（GPU 1枚、数分）**
+
+```bash
+make in
+CUDA_VISIBLE_DEVICES=1 python script/bench_models.py --device cuda
+exit
+```
+
+Xdim と GT-base・GT-large の、推論と学習の1回の時間を比べる（Mac の CPU では GT-base が推論 2.1倍・学習 1.4倍）。
+
+**6-3. GT の交易なしを2時間（4節と同じ条件で、GPU だけ 1・2 に）**
+
+```bash
+make run CMD="CUDA_VISIBLE_DEVICES=1,2 timeout 2h python script/train.py --trade_deactivated --use_archive --seed 1 --model_type gt --experiment_name gt_notrade_speed --num_actors 24"
+```
+
+- 1〜2分後に `tail -f logs/<日時>.log` で `[Speed]` と `Learner completed step` が増えていくのを確かめる
+- 2時間後、4節と同じやり方で `experiments/gt_notrade_speed/speed_log.csv` の最後の30分の平均を出し、Xdim と比べる
+- GPU のメモリ不足なら `--batch_size`・`--inference_batch_size` を減らす。遅すぎるなら層数・次元・並列数を見直す（CLAUDE.md 段階6）
+- 対局の記録から観測を作り直す関数と JSettlers との評価は、まだ Xdim だけ（GT の学習には要らない）
+
+## 7. 片付け
 
 - `make down` でコンテナを消す。リポジトリの中のファイル（`.venv`、`experiments`、`results`、`logs`、`.cache`）はホストに残る
 - 次に使うときは `make init` だけでよい（`.venv` はそのまま使える）
 
-## 7. よくある失敗
+## 8. よくある失敗
 
 | 症状 | 原因と対処 |
 |---|---|

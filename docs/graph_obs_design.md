@@ -347,7 +347,15 @@ JSettlers … pycatan/src/jsettler_state.rs が JSettlers の状態からエン�
 - 隣接表と行の並びの定数は `pycatan.graph_topology()`（dict。隣接表は `(組の数, 2)` の int64）
 - 対局記録から観測を作り直す関数（`get_turn_observation` など）と JSettlers の観測は、まだ Xdim だけ（段階5で対応）
 
-| 場所 | 変えること | 段階 |
+**段階5で確定したこと（2026-11-29）**：
+- 引数：`--model_type {xdim,gt}`（既定 xdim）、`--obs_format {xdim,graph}`（省略時は model_type に合わせる）、`--gt_size {base,large}`、`--gt_bias {shared,per_layer}`、`--gt_reward {xdim,win}`。gt には `--trade_deactivated` が必要で、`--simple_ppo`・`--omit_rpv` とは一緒に使えない（起動時にエラー）
+- モデル：`gt_model.CatanGTPolicy` が `CatanGTModel` を包み、train.py の `model(boards, flats) -> (logits, value [B,1], None)` に合わせる。value は席0の勝率（5-1）。チェックポイントのキーは `gt.` で始まる
+- 盤面の受け渡し：`boards_to_model_input`（train.py）が、Xdim のときだけ `permute(0,3,2,1)` する。actor のバッファは `obs_board_shape`（graph は (150, 33)）。`input_board_shape` は Xdim の形のまま残す（交易のモデル `TradeExpectorNet` を作るのに使う。GT では作るが使われない）
+- 報酬：`episode_reward`（train.py）。Xdim の経路は今までと同じ値
+- 交易の一手読み（`execute_lookahead`）は、交易の提案が選ばれない限りすぐ戻るので、GT（交易のロジット None）でもそのまま通る
+- **未実装**：5-2 の他の席の勝率の補助の損失（既定の係数0なので、学習には影響しない）、対局記録から観測を作り直す関数と JSettlers の観測（評価用）
+- 確認：Mac の CPU で GT と Xdim の試運転が1周、Evaluator の GT の経路で32局面×600手が合法手だけで進む、`tests/test_gt_train.py`
+
 |---|---|---|
 | `pycatan/src/py_catan_observation.rs` | トークンの行列 `int8[150, 33]` を作る関数を足す（今の盤面・ベクトルの関数は残す） | 3 |
 | `pycatan/src/vec_env.rs`、`environment.rs` | 観測の形式を選ぶ引数（既定は今の形式）。graph のときは boards の位置にトークンの行列、flats は大きさ0（または使わない） | 3 |

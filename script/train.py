@@ -32,6 +32,7 @@ from typing import Tuple, List, Dict
 import pycatan  # main で pycatan.PyObservationFormat などを使う（本家では抜けていた）
 from pycatan import MultiVecEnvState
 from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_SimplePPO, CatanXDimModel_OmitRPV, get_board_logits_mask, TradeDecisionHandler
+from pycatan.train.gt_model import CatanGTPolicy
 from pycatan.utils import load_args, save_args 
 from pycatan.train.precision import Precision, PRECISIONS
 from pycatan.train.run_info import save_run_info
@@ -55,6 +56,49 @@ def seed_process(seed):
     np.random.seed(seed % (2**32))
     torch.manual_seed(seed)
     
+def boards_to_model_input(boards, device, config, dtype=torch.float32):
+    """観測の盤面（numpy）をモデルの入力の Tensor にする。
+    Xdim：(N, 幅, 高さ, チャンネル) → (N, チャンネル, 高さ, 幅)。graph（GT）：トークンの行列 (N, 150, 33) をそのまま。
+    dtype=None なら型を変えない（learner は int8 のまま持ち、小分けにしてから float にする）"""
+    t = torch.from_numpy(boards).to(device) if dtype is None else torch.from_numpy(boards).to(device, dtype=dtype)
+    if config.get("obs_format", "xdim") == "graph":
+        return t
+    return t.permute(0, 3, 2, 1)
+
+
+def episode_reward(config, winner=None, vp_diff=None):
+    """終局（winner を渡す）か打ち切り（winner=None）のときの、席ごとの報酬。
+    Xdim（model_type=xdim）は従来どおり：勝者 +0.75、他 -0.75/(n-1)、＋vp_reward×(勝利点−平均)。打ち切りは draw_reward。
+    GT の経路（model_type=gt）は --gt_reward で選ぶ（docs/graph_obs_design.md 5-3）：
+    - xdim（既定）：Xdim の報酬を 0.75/(n-1) だけ上にずらす。4人戦では勝者 1、他 0（＋勝利点の差の項）、
+      打ち切り -1/12。終局にだけ与えて γ=1 なので、アドバンテージは Xdim と同じ
+    - win：勝者 1、他 0 だけ。打ち切りは全員 0"""
+    n = config["num_players"]
+    gt_mode = config.get("gt_reward", "xdim") if config.get("model_type", "xdim") == "gt" else None
+    if gt_mode == "win":
+        reward = np.zeros(n, dtype=np.float32)
+        if winner is not None:
+            reward[winner] = 1.0
+        return reward
+    if winner is None:
+        reward = np.full(n, config["draw_reward"], dtype=np.float32)
+    else:
+        reward = np.array([config["vp_reward"] * vp_diff[pos] + (0.75 if pos == winner else -0.75 / (n - 1))
+                           for pos in range(n)], dtype=np.float32)
+    if gt_mode == "xdim":
+        reward = reward + np.float32(0.75 / (n - 1))
+    return reward
+
+
+def resolve_policy_model(name):
+    return {
+        "CatanXDimModel": CatanXDimModel,
+        "CatanXDimModel_SimplePPO": CatanXDimModel_SimplePPO,
+        "CatanXDimModel_OmitRPV": CatanXDimModel_OmitRPV,
+        "CatanGTPolicy": CatanGTPolicy,
+    }.get(name, CatanXDimModel)  # どれにも当てはまらない場合は従来どおり Xdim
+
+
 @ray.remote
 class ReplayBuffer:
     def __init__(self, capacity=10):
@@ -104,16 +148,7 @@ class InferenceServer:
         self.use_amp = self.prec.enabled
         self.use_archive = config["use_archive"]
 
-        match config["policy_model_class"]:
-            case "CatanXDimModel":
-                self.PolicyModel = CatanXDimModel
-            case "CatanXDimModel_SimplePPO":
-                self.PolicyModel = CatanXDimModel_SimplePPO
-            case "CatanXDimModel_OmitRPV":
-                self.PolicyModel = CatanXDimModel_OmitRPV
-            case _:
-                # どれにも当てはまらない場合のデフォルト設定
-                self.PolicyModel = CatanXDimModel
+        self.PolicyModel = resolve_policy_model(config["policy_model_class"])
 
 
         # モデル定義 (ここではまだ重みをロードしない)
@@ -243,7 +278,7 @@ class InferenceServer:
                 version_indices_sorted = sort_indices[start:end]
 
                 # 2. GPU転送
-                board_gpu = torch.from_numpy(boards[version_indices_sorted]).to(self.device, dtype=torch.float32).permute(0,3,2,1)
+                board_gpu = boards_to_model_input(boards[version_indices_sorted], self.device, self.config)
                 flat_gpu = torch.from_numpy(flats[version_indices_sorted]).to(self.device, dtype=torch.float32)
                 normal_mask_gpu = torch.from_numpy(normal_masks[version_indices_sorted]).to(self.device)
                 trade_mask_gpu = torch.from_numpy(trade_masks[version_indices_sorted]).to(self.device)
@@ -393,6 +428,7 @@ class Actor:
                 trade_activated= not self.config["trade_deactivated"],
                 trade_limit=self.config["trade_limit"],
                 seed=actor_seed,  # None なら従来どおり
+                obs_format=self.config.get("obs_format", "xdim"),
             )
             self.file_count = 0
             self.data_dir = os.path.join(self.config["exp_dir"], "data")
@@ -428,7 +464,7 @@ class Actor:
             num_opponents = self.config["num_players"] - 1
             num_recipes = self.config["trade_action_dim"] // num_opponents
 
-            board_buf = np.zeros((BUFFER_SIZE, NUM_ENVS, *self.config["input_board_shape"]), dtype=np.int8)
+            board_buf = np.zeros((BUFFER_SIZE, NUM_ENVS, *self.config.get("obs_board_shape", self.config["input_board_shape"])), dtype=np.int8)
             flat_buf = np.zeros((BUFFER_SIZE, NUM_ENVS, self.config["input_scalar_dim"]), dtype=np.float32)
             masks_buf = np.zeros((BUFFER_SIZE, NUM_ENVS, self.config["action_dim"]), dtype=np.bool_)
             trade_masks_buf = np.zeros((BUFFER_SIZE, NUM_ENVS, num_recipes), dtype=np.bool_)
@@ -546,7 +582,7 @@ class Actor:
                                 trade_info_buf[indices1, env_index],
                                 trade_info_buf[indices2, env_index]
                             ), axis=0)
-                        traj["reward"] = np.array([self.config["vp_reward"] * vp_diff[pos] + (0.75 if pos == winner else -0.75/(self.config["num_players"] - 1)) for pos in range(self.config["num_players"])], dtype=np.float32)
+                        traj["reward"] = episode_reward(self.config, winner=winner, vp_diff=vp_diff)
                         games_buffer.append(traj)
                         # print(f"[Actor] Finished episode in env {env_index}, winner: Player {winner}, VPs: {vps}")
 
@@ -605,7 +641,7 @@ class Actor:
                                 trade_info_buf[indices1, env_index],
                                 trade_info_buf[indices2, env_index]
                             ), axis=0)
-                        traj["reward"] = np.array([self.config["draw_reward"] for _ in range(self.config["num_players"])], dtype=np.float32) # 長引きすぎた場合の報酬はconfigで設定
+                        traj["reward"] = episode_reward(self.config)  # 長引きすぎた場合（打ち切り）。報酬はconfigで設定
                         games_buffer.append(traj)
                             # 新しいエピソードの準備
                         start_indices[env_index] = (current_ptr + 1) % BUFFER_SIZE
@@ -666,16 +702,7 @@ class Evaluator:
             self.config, self.device, self.use_amp, amp_dtype=self.prec.dtype
         )
 
-        match config["policy_model_class"]:
-            case "CatanXDimModel":
-                self.PolicyModel = CatanXDimModel
-            case "CatanXDimModel_SimplePPO":
-                self.PolicyModel = CatanXDimModel_SimplePPO
-            case "CatanXDimModel_OmitRPV":
-                self.PolicyModel = CatanXDimModel_OmitRPV
-            case _:
-                # どれにも当てはまらない場合のデフォルト設定
-                self.PolicyModel = CatanXDimModel
+        self.PolicyModel = resolve_policy_model(config["policy_model_class"])
         
         self.model = self.PolicyModel(config).to(self.device)
         self.trade_model = TradeExpectorNet(config).to(self.device)
@@ -688,6 +715,7 @@ class Evaluator:
             trade_activated= not self.config["trade_deactivated"],
             trade_limit=self.config["trade_limit"],
             seed=evaluator_seed,  # None なら従来どおり
+            obs_format=self.config.get("obs_format", "xdim"),
         )
         # ログ設定
         self.step = 0
@@ -744,7 +772,7 @@ class Evaluator:
         if boards.shape[0] == 0: return None
 
         # Tensor化
-        board_gpu = torch.from_numpy(boards).to(self.device, dtype=torch.float32).permute(0,3,2,1)
+        board_gpu = boards_to_model_input(boards, self.device, self.config)
         flat_gpu = torch.from_numpy(flats).to(self.device, dtype=torch.float32)
 
         if self.config["simple_ppo"]:
@@ -994,16 +1022,7 @@ class Learner:
             with open(self.log_path, "w") as f:
                 f.write("Step,Loss,PolicyLoss,ValueLoss,Entropy\n")
         
-        match config["policy_model_class"]:
-            case "CatanXDimModel":
-                self.PolicyModel = CatanXDimModel
-            case "CatanXDimModel_SimplePPO":
-                self.PolicyModel = CatanXDimModel_SimplePPO
-            case "CatanXDimModel_OmitRPV":
-                self.PolicyModel = CatanXDimModel_OmitRPV
-            case _:
-                # どれにも当てはまらない場合のデフォルト設定
-                self.PolicyModel = CatanXDimModel
+        self.PolicyModel = resolve_policy_model(config["policy_model_class"])
 
         self.model = self.PolicyModel(config).to(self.device)
         self.trade_model = TradeExpectorNet(config).to(self.device)
@@ -1143,7 +1162,7 @@ class Learner:
             # print("Learner received data batch.")
 
             # --- Phase 1: Inference & Reg Policy ---
-            all_boards = torch.from_numpy(batch_data["boards"]).to(self.device).permute(0,3,2,1)  # (N,W,H,C) -> (N,C,H,W) # 大きいのでint8で保持
+            all_boards = boards_to_model_input(batch_data["boards"], self.device, self.config, dtype=None)  # Xdim は (N,W,H,C) -> (N,C,H,W)。大きいのでint8で保持
             all_flats = torch.from_numpy(batch_data["flats"]).to(self.device, dtype=torch.float32)
             all_log_probs = torch.from_numpy(batch_data["log_probs"]).to(self.device, dtype=torch.float32)
             all_trade_infos = torch.from_numpy(batch_data["trade_infos"]).to(self.device, dtype=torch.float32)
@@ -1464,6 +1483,17 @@ if __name__ == "__main__":
     parser.add_argument("--use_archive", action="store_true", help="InferenceServerでアーカイブを使用")
     parser.add_argument("--simple_ppo", action="store_true", help="平坦なPPOモデルを使用")
     parser.add_argument("--omit_rpv", action="store_true", help="RPV(資源選好ベクトル)を省略")
+    # GT の経路（CLAUDE.md 段階5、docs/graph_obs_design.md）。指定しなければ従来の Xdim のまま
+    parser.add_argument("--model_type", type=str, default="xdim", choices=["xdim", "gt"],
+                        help="モデル。gt は Graph Transformer（--obs_format graph と --trade_deactivated が必要。graph は自動で選ぶ）")
+    parser.add_argument("--obs_format", type=str, default=None, choices=["xdim", "graph"],
+                        help="観測の形式。省略時は --model_type に合わせる（xdim→xdim、gt→graph）")
+    parser.add_argument("--gt_size", type=str, default="base", choices=["base", "large"],
+                        help="GT の大きさ。base：d=64・4層（Xdim とほぼ同じパラメータ数）、large：d=128・4層")
+    parser.add_argument("--gt_bias", type=str, default="shared", choices=["shared", "per_layer"],
+                        help="関係・距離のバイアスを全層で共有するか、層ごとに持つか")
+    parser.add_argument("--gt_reward", type=str, default="xdim", choices=["xdim", "win"],
+                        help="GT の報酬。xdim：Xdim と同じ学習の信号（0.75/(n-1) ずらす）、win：勝者 1・他 0・打ち切り 0")
 
     parser.add_argument("--archive_size", type=int, default=16, help="InferenceServerアーカイブモデル数")
     parser.add_argument("--archive_slot_size", type=int, default=16, help="InferenceServerアーカイブスロット数")
@@ -1567,6 +1597,31 @@ if __name__ == "__main__":
     
     if args.omit_rpv:
         args.policy_model_class = "CatanXDimModel_OmitRPV"
+
+    # 観測の形式とモデルの選択（GT の経路）。input_board_shape は Xdim の盤面の形のまま残す
+    # （交易のモデル TradeExpectorNet が使う）。actor のバッファは obs_board_shape を使う
+    if args.obs_format is None:
+        args.obs_format = "graph" if args.model_type == "gt" else "xdim"
+    if args.model_type == "gt":
+        problems = []
+        if args.obs_format != "graph":
+            problems.append("--obs_format graph が必要")
+        if not args.trade_deactivated:
+            problems.append("--trade_deactivated が必要（GT はプレイヤー間の交易の頭を持たない）")
+        if args.simple_ppo or args.omit_rpv:
+            problems.append("--simple_ppo・--omit_rpv とは一緒に使えない")
+        if problems:
+            parser.error("--model_type gt: " + "、".join(problems))
+        args.policy_model_class = "CatanGTPolicy"
+    elif args.obs_format == "graph":
+        parser.error("--obs_format graph は --model_type gt と一緒に使う（Xdim のモデルはトークンの行列を読めない）")
+    if args.obs_format == "graph":
+        g_env = pycatan.SingleEnvironment.new(format=pycatan.PyObservationFormat(graph=True), opponents=opponents, trade_activated=True)
+        _, g_board, *_ = g_env.start()
+        g_env.close()
+        args.obs_board_shape = g_board.shape
+    else:
+        args.obs_board_shape = args.input_board_shape
 
     if args.resume_dir:
         # Resumeモード

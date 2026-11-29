@@ -365,3 +365,23 @@ def export_onnx(model, filename, opset_version=17):
         dynamic_axes={"tokens": {0: "batch"}, "logits": {0: "batch"}, "win_probs": {0: "batch"}},
         opset_version=opset_version,
     )
+
+
+class CatanGTPolicy(nn.Module):
+    """script/train.py の学習の仕組みに GT をつなぐための包み（CLAUDE.md 段階5）。
+
+    train.py は Xdim のモデルと同じく model(boards, flats) -> (logits, value, trade_logits) で呼ぶ。
+    - boards：トークンの行列 [B, 150, 33]（obs_format="graph" のとき current_boards に入るもの）
+    - flats：使わない（Xdim と同じ受け渡しの形を保つために受け取るだけ）
+    - value：自分の席（席0）の勝率 [B, 1]。GAE と価値の MSE に、Xdim の価値の代わりに使う
+      （docs/graph_obs_design.md 5-1）。他の席の勝率は今は学習に使わない（5-2、補助の損失は未実装）
+    - trade_logits：None（交易なし。4節の T2）
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        self.gt = CatanGTModel(config)
+
+    def forward(self, boards, flats=None):
+        logits, win_probs, _ = self.gt(boards)
+        return logits, win_probs[:, :1], None
