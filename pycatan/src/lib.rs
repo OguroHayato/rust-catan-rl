@@ -6,6 +6,7 @@ mod py_catan_observation;
 mod py_observation_format;
 mod jsettler_state;
 mod terminal_game;
+mod graph_observation;
 
 use pyo3::prelude::*;
 
