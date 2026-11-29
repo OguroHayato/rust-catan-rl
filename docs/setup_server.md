@@ -156,7 +156,7 @@ make run CMD="CUDA_VISIBLE_DEVICES=0,1 timeout 2h python script/train.py --trade
 | `bottleneck` | 最初は `inference`、後半は `learner`（推論の計算の割合 0.96、learner の計算の割合 0.62。どちらもほぼ満杯） |
 
 - `timeout` で止めたとき、ログの最後に Ray の `SIGTERM received` のスタックトレースと `timeout: the monitored command dumped core` が出るが、想定どおり。プロセスは残らなかった（`make ps` が空、GPU も空）
-- ディスク：対局の記録（`data/`）が1本で 10〜20GB 増える見込み（Mac の試運転の記録からの概算。`du -sh experiments/<名前>/data` で確かめる）
+- ディスク：対局の記録（`data/`）は2時間で 74MB → 1本（約6日）で約5GB
 
 ## 5. 3人戦の短い学習（2.6 の 9）
 
@@ -199,6 +199,32 @@ make run CMD="CUDA_VISIBLE_DEVICES=1,2 timeout 2h python script/train.py --trade
 - 2時間後、4節と同じやり方で `experiments/gt_notrade_speed/speed_log.csv` の最後の30分の平均を出し、Xdim と比べる
 - GPU のメモリ不足なら `--batch_size`・`--inference_batch_size` を減らす。遅すぎるなら層数・次元・並列数を見直す（CLAUDE.md 段階6）
 - 対局の記録から観測を作り直す関数と JSettlers との評価は、まだ Xdim だけ（GT の学習には要らない）
+
+**結果（2026-11-29、GPU 2・3、ほかは4節の Xdim と同じ条件）**：
+
+`bench_models.py`（GPU 2、モデル単体）：
+
+| モデル | 推論 2048局面 | 学習の1回 1024局面 | メモリ（推論・学習） |
+|---|---|---|---|
+| Xdim | 26.7 ms | 62.4 ms | 0.56GB・1.2GB |
+| GT-base | 140.3 ms（5.3倍） | 335.4 ms（5.4倍） | 3.1GB・4.7GB |
+| GT-large | 180.7 ms（6.8倍） | 406.3 ms（6.5倍） | 3.5GB・7.3GB |
+
+2時間の学習（`experiments/gt_notrade_speed`、最後の30分の平均。Xdim は4節の値）：
+
+| 項目 | Xdim | GT-base |
+|---|---|---|
+| 1秒あたりの手 | 11,691 | 7,948 |
+| 1時間あたりの対局 | 69,360 | 29,774 |
+| 1時間あたりの learner の更新 | 1,135 | 298（2時間で 551 回） |
+| 16万回の更新にかかる日数 | 5.9日 | **21.7日** |
+| 計算の割合（推論・learner） | 0.96・0.62 | 0.95・0.96 |
+| GPU のメモリの最大（learner・推論） | 1.35GB・0.36GB | 4.98GB・1.67GB |
+| `bottleneck` | learner | learner |
+| 対局の記録（2時間） | 74MB | 43MB |
+
+- エラーなく2時間回った（`Traceback` 0、プロセスも残らなかった）。GT の初期の価値の予測は 0.25（1/4）から始まる
+- learner の計算がほぼ100%で、更新の速さが Xdim の約 1/3.8。このままでは1本に約22日かかる
 
 ## 7. 片付け
 
