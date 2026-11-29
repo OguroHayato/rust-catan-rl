@@ -270,3 +270,96 @@ GT（Pre-LN、4ヘッド、FFN 4d）。埋め込みと出力の頭は書き方�
 - actor の報酬の計算（`traj["reward"]`、勝者・打ち切りの2か所）を、GT の報酬の設定で切り替える
 - learner が価値を受け取る箇所：モデルが返す各席の勝率から、席0の値を取り出して今の `values` の代わりにする
 - 5-2 の補助の損失（係数0なら計算しない）
+
+## 6. 盤面の番号と隣接表（段階3の土台、2026-11-29 に確認）
+
+### 座標と番号
+
+- タイル・辺・頂点は、1つの整数の座標 `Coord { x, y }` の格子の上にある（`catan/src/board/utils/coord.rs`）。座標の種類（タイル・辺・頂点・空き）は `get_hash`（y を4で割った余りと x の組）で決まる
+- 盤面は `catan/src/board/layout/default.rs` の `DEFAULT` で、全局で同じ。`c(y, x)` は **y が先**（`Coord::new(x, y)`）なので注意
+  - `hexes`：ソースに書いた順（y＝−4 の行から、行の中は x の小さい順）。最初の3つは (x,y)＝(−4,−4)、(0,−4)、(4,−4)
+  - `paths`・`intersections`：タイルの隣から集めて `BTreeSet` で並べ替えたもの。`Coord` の順序は **y、次に x**（`impl Ord for Coord`）
+- **トークンの行の番号＝この3つの並びの番号**とする（行動の番号の並びと同じ。論点4）
+- 盤面に対応する行動を作る関数（`generate_possible_actions_without_state`）も同じ3つの並びを使っている
+
+### 隣接表（Rust が最初に1回だけ出す）
+
+`catan/src/board/utils/topology.rs` の近傍の関数で作る。数は、座標の決まりを Python で再現して数えた値（段階3の `cargo test` で Rust の値として確かめ直す）：
+
+| 表 | 作り方 | 確認した数 |
+|---|---|---|
+| タイル→頂点 | `hex_intersection_neighbours` | 全タイルが6、計114 |
+| 頂点→タイル | `intersection_hex_neighbours` | 3つ：24頂点、2つ：12頂点、1つ：18頂点 |
+| 頂点→辺 | `intersection_path_neighbours` | 3本：36頂点、2本：18頂点、計144（＝辺72×2） |
+| 辺→頂点 | `path_intersection_neighbours` | 全辺が2 |
+| 頂点–頂点（辺でつながる） | `intersection_intersection_neighbours` | 72組（辺の数と同じ） |
+| 辺–辺（頂点を共有する） | `path_path_neighbours` | 126組。4本：42辺、3本：24辺、2本：6辺 |
+
+- 頂点–頂点は「間に辺が1本ある」、辺–辺は「頂点を共有する」と同じ組になることを確かめた
+- **注意**：近傍の関数は、盤面の外にある座標も返すことがある。`RawTopology` は `Layout::contains_coord`（盤面を囲む範囲の判定）でしか除いておらず、海側の頂点からは盤面に無い辺・頂点が18個ずつ出てくる。**隣接表は `paths`・`intersections` に含まれるかで除く**こと
+- 港は頂点の特徴量（論点2）なので、隣接表には入れない
+
+### 距離 D（Python で作る）
+
+- タイル–頂点、頂点–辺 の隣接だけをつないだグラフで BFS する（CLAUDE.md 5.3）
+- 盤面の 145 トークン（19＋54＋72）の間の最大距離は 12。距離が 10 以上の組は 1,896 組（全体の約9%）で、番号10にまとめる
+- 席・全体のトークンが関わる組は、論点3の番号（席と盤面 11、席同士 12、全体 13、自分自身 0）
+
+## 7. train.py の中の経路と、GT のために変える箇所（段階5の土台、2026-11-29 に確認）
+
+### 今の経路
+
+```
+Rust の VecEnv（pycatan/src/vec_env.rs）
+  └ step / reset が (ids, boards[N,21,11,C] int8, flats[N,F] int8, 合法手のマスク, 交易のマスク, 席, 終局) を返す
+MultiVecEnvState（pycatan/python/pycatan/utils.py）… current_boards / current_flats に保持
+Actor（script/train.py）
+  ├ board_buf[1000, 128, *input_board_shape] int8、flat_buf[1000, 128, input_scalar_dim] に1手ずつためる
+  ├ InferenceServer.inference(boards, flats, …) に投げて行動をもらう
+  └ 終局・打ち切りで1局分を切り出し、報酬（traj["reward"]）を付けて ReplayBuffer へ
+InferenceServer
+  ├ boards を float32 にして permute(0,3,2,1)（N,W,H,C → N,C,H,W）、model(board, flat) → (logits, value, trade_logits)
+  ├ アーカイブ（--use_archive）：過去の重みを PolicyModel で複数持ち、席ごとに使い分ける
+  └ 交易の先読み（TradeDecisionHandler）：交易ありのときだけ、v_curr と board/flat を使う
+ReplayBuffer … boards・flats・actions・masks・… を np.concatenate して learner へ
+Learner
+  ├ boards を GPU へ（int8 のまま、permute）、_batched_inference で今の方策の logits と value を計算
+  ├ value（[N]）で GAE（_compute_targets）、席0・1だけ残して PPO の更新（model(b_boards, b_flats)）
+  └ 交易のモデル（TradeExpectorNet）の学習：交易の提案があったときだけ（交易なしでは0件）
+Evaluator … 席0＝最新、他＝過去の自分（evaluator_opponent.pth）。同じ PolicyModel の作り
+書き出し … pycatan/train/inference.py の export_onnx（入力名 'board', 'flat'）
+JSettlers … pycatan/src/jsettler_state.rs が JSettlers の状態からエンジンの State を作り、同じ PyCatanObservation で観測を作る
+           → jsettlers/agents.py の NoTradeAgent が ONNX に (board, flat) を渡す
+```
+
+- 入力の大きさは、学習の最初にダミーの環境を1つ作って決めている（`input_board_shape`、`input_scalar_dim`）
+
+### 変える箇所（案。段階3・5で確定する）
+
+観測の受け渡しは、**今の `boards` の枠にトークンの行列を入れる**案を基本にする。こうすると、バッファ・ReplayBuffer・データの連結は形が変わるだけで、コードはほぼそのまま使える。
+
+| 場所 | 変えること | 段階 |
+|---|---|---|
+| `pycatan/src/py_catan_observation.rs` | トークンの行列 `int8[150, 33]` を作る関数を足す（今の盤面・ベクトルの関数は残す） | 3 |
+| `pycatan/src/vec_env.rs`、`environment.rs` | 観測の形式を選ぶ引数（既定は今の形式）。graph のときは boards の位置にトークンの行列、flats は大きさ0（または使わない） | 3 |
+| Rust から Python へ | 隣接表と並びを返す関数（最初に1回だけ呼ぶ） | 3 |
+| `pycatan/python/pycatan/utils.py` | `MultiVecEnvState` に観測の形式の引数を通す | 3 |
+| `script/train.py` 引数 | `--obs_format {xdim,graph}`、`--model_type {xdim,gt}`、GT の大きさ（base/large）、報酬の設定（論点5）、他の席の勝率の補助の損失の係数 | 5 |
+| InferenceServer・Learner・Evaluator | `permute(0,3,2,1)` は Xdim の盤面用。graph のときは行わない。モデルの作り（`PolicyModel`）を `--model_type` で選ぶ | 5 |
+| Learner の価値 | モデルが返す各席の勝率 `[N, 4]` から席0を取り出して、今の `values`（`[N]`）の代わりにする。5-2 の補助の損失 | 5 |
+| Actor の報酬 | `traj["reward"]`（勝者と打ち切りの2か所）を GT の報酬の設定で切り替える | 5 |
+| 交易のモデル | GT・交易なしでは `TradeExpectorNet` を使わない（Xdim の観測を前提にしているため）。作るだけで学習しない、または作らない | 5 |
+| アーカイブ・Evaluator の相手 | 同じ `PolicyModel` で作るので、モデルの選択を通せばよい | 5 |
+| `pycatan/train/inference.py` の書き出し | 入力名 `'tokens'`、人数で変わる軸を dynamic に | 4 |
+| `jsettler_state.rs`・`jsettlers/agents.py` | JSettlers の状態からもトークンの行列を作る（エンジンの State から作るので、同じ関数を使える）。エージェントが観測の形式を選べるようにする | 3・5 |
+| `script/check_env.py` | graph の観測の形・新旧の観測の食い違いの確認を足す | 3 |
+
+### スカラーの価値を前提にしている箇所
+
+| 場所 | 前提 | GT での扱い |
+|---|---|---|
+| Learner の `_batched_inference` のあと | `values.reshape(-1)` で `[N]` | 席0の勝率を取り出して `[N]` にする |
+| `_compute_targets`（GAE） | 手番の人の価値1つ | そのまま（席0の勝率を渡す） |
+| 価値の損失 | `F.mse_loss(val_pred.reshape(-1), b_v_tgt)` | 席0の勝率で MSE。5-2 の補助の損失は別に足す |
+| InferenceServer の `v_curr` | 交易の先読みにだけ使う | 交易なしでは使わない |
+| ログ（Mean V-prediction など） | 価値が −1〜1 | GT では 0〜1（報酬を 0.25 ずらしたため、Xdim の値と直接は比べない） |
