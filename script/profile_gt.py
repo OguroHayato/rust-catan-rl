@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as F
 
 import pycatan
-from pycatan.train.gt_model import CatanGTModel, V0, S0, G0, N_TOKENS
+from pycatan.train.gt_model import CatanGTModel, V0, S0, G0, N_TOKENS, attention_layout, fit_attention_bias
 from pycatan.train.precision import Precision
 
 
@@ -104,12 +104,15 @@ def stage_times(model, tokens, prec, device, reps):
         valid = torch.ones(tokens.shape[0], N_TOKENS, dtype=torch.bool, device=device)
         valid[:, S0:G0] = tokens[:, S0:G0, 0] > 0
         key_mask = torch.zeros(valid.shape, dtype=x.dtype, device=device).masked_fill(~valid, -1e9)[:, None, None, :]
-        t["注意のバイアスの組み立て"] = timeit(lambda: model._attention_bias(0, owner, key_mask), device, reps)
-        bias = model._attention_bias(0, owner, key_mask)
+        dtype, pad = attention_layout(tokens.device)  # fp16 ではバイアスを fp16 にし、トークンを埋める（encode と同じ）
+        t["注意のバイアスの組み立て"] = timeit(
+            lambda: fit_attention_bias(model._attention_bias(0, owner, key_mask), dtype, pad), device, reps)
+        bias = fit_attention_bias(model._attention_bias(0, owner, key_mask), dtype, pad)
+        x = F.pad(x, (0, 0, 0, pad)) if pad else x
         for i, layer in enumerate(model.layers):
             t[f"層 {i}"] = timeit(lambda layer=layer, x=x: layer(x, bias, x[:, G0]), device, reps)
             x = layer(x, bias, x[:, G0])
-        h = model.final_ln(x)
+        h = model.final_ln(x[:, :N_TOKENS])
         t["出力の頭"] = timeit(lambda: model.heads(h, tokens), device, reps)
     forward, step = make_step(model, tokens, prec)
     t["順伝播（全体）"] = timeit(forward, device, reps)

@@ -182,6 +182,34 @@ class GTLayer(nn.Module):
         return self.modulation(x, context)
 
 
+# ------------------------------------------------------------------ 注意の速い計算（fp16）
+# fp16 の autocast の中では、注意のバイアスを q と同じ fp16 にし、トークンの数を 8 の倍数（150 → 152）に
+# 埋めると、SDPA が速い計算（EFFICIENT_ATTENTION）を選べる。そうしないと遅い計算（MATH）になる
+# （2080 Ti で注意1層の順伝播＋逆伝播が 20.4 → 8.1 ms、script/check_sdpa.py）。埋めたトークンはキーとして隠し、
+# 最後に取り除くので、出力は埋めないときと（fp16 の丸めの範囲で）同じ。fp32 では MATH のほうが速いので何もしない。
+ATTN_PAD_MULTIPLE = 8
+_MASK = -1e9  # 隠すキーに足す値（fp16 にすると -inf になる。各行に隠さないキーが必ずあるので NaN にはならない）
+
+
+def attention_layout(device):
+    """(バイアスの dtype, 足すトークンの数)。fp16・bf16 の autocast（CUDA）のときだけ (その dtype, 2)、他は (None, 0)。"""
+    if device.type == "cuda" and torch.is_autocast_enabled("cuda"):
+        dtype = torch.get_autocast_dtype("cuda")
+        if dtype in (torch.float16, torch.bfloat16):
+            return dtype, -N_TOKENS % ATTN_PAD_MULTIPLE
+    return None, 0
+
+
+def fit_attention_bias(bias, dtype, pad):
+    """バイアス [.., L, L]（または [.., 1, L]）を、埋めたトークンの分だけ広げ、dtype にする。
+    埋めたトークンはキーとして隠す（列に _MASK）。埋めたトークンの行（クエリ）は 0 で埋める（出力は捨てる）。"""
+    if pad:
+        bias = F.pad(bias, (0, pad), value=_MASK)
+        if bias.shape[-2] > 1:
+            bias = F.pad(bias, (0, 0, 0, pad), value=0.0)
+    return bias if dtype is None else bias.to(dtype)
+
+
 # ------------------------------------------------------------------ モデル
 class CatanGTModel(nn.Module):
     """GT のモデル。config のキーは docs/gt_model_spec.md 2節。
@@ -325,16 +353,20 @@ class CatanGTModel(nn.Module):
         # 空きの席はキーとしてマスクする（-inf ではなく大きな負の数。全部マスクされて NaN になるのを避ける）
         valid = torch.ones(tokens.shape[0], N_TOKENS, dtype=torch.bool, device=tokens.device)
         valid[:, S0:G0] = tokens[:, S0:G0, 0] > 0
-        key_mask = torch.zeros(valid.shape, dtype=x.dtype, device=x.device).masked_fill(~valid, -1e9)
+        key_mask = torch.zeros(valid.shape, dtype=x.dtype, device=x.device).masked_fill(~valid, _MASK)
         key_mask = key_mask[:, None, None, :]  # [B, 1, 1, L]
         owner = self.owner_relations(tokens)
 
-        shared = self._attention_bias(0, owner, key_mask) if self.shared_bias else None
+        # fp16 のときは、バイアスを1回だけ fp16 にし、トークンを 152 に埋める（上の attention_layout）
+        dtype, pad = attention_layout(tokens.device)
+        if pad:
+            x = F.pad(x, (0, 0, 0, pad))
+        shared = fit_attention_bias(self._attention_bias(0, owner, key_mask), dtype, pad) if self.shared_bias else None
         for i, layer in enumerate(self.layers):
-            bias = shared if self.shared_bias else self._attention_bias(i, owner, key_mask)
+            bias = shared if self.shared_bias else fit_attention_bias(self._attention_bias(i, owner, key_mask), dtype, pad)
             context = x[:, G0]  # 変調のフックに渡す（今は使わない）
             x = layer(x, bias, context)
-        return self.final_ln(x)
+        return self.final_ln(x[:, :N_TOKENS])
 
     # ---------------------------------------------------------------- 出力の頭
     def heads(self, h, tokens):

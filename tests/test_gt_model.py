@@ -213,6 +213,47 @@ def test_fast_attention_bias_matches_reference(n, bias_mode):
         torch.testing.assert_close(grads[0], grads[1], rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("bias_mode", ["shared", "per_layer"])
+def test_attention_padding_keeps_outputs(monkeypatch, bias_mode):
+    """fp16 の速い計算のためにトークンを 150 → 152 に埋めても、出力と勾配は埋めないときと同じ
+    （埋めたトークンはキーとして隠し、最後に取り除く）。CPU では fp16 の経路に入らないので、埋める処理だけを
+    fp32 で強制して確かめる。"""
+    n = 4
+    assert gt_model.attention_layout(torch.device("cpu")) == (None, 0)  # CPU・fp32 では何もしない
+    model = make_model(n, gt_bias=bias_mode)
+    g = torch.Generator().manual_seed(3)
+    with torch.no_grad():
+        for emb in list(model.rel_bias) + list(model.dist_bias):
+            emb.weight.copy_(torch.randn(emb.weight.shape, generator=g))
+    tokens, _ = sample_tokens(n, steps=300)
+
+    def run():
+        model.zero_grad()
+        logits, win, _ = model(tokens)
+        (logits.square().mean() + win.sum()).backward()
+        return logits.detach(), win.detach(), [p.grad.clone() for p in model.parameters() if p.grad is not None]
+
+    plain = run()
+    monkeypatch.setattr(gt_model, "attention_layout", lambda device: (None, 2))
+    padded = run()
+    torch.testing.assert_close(padded[0], plain[0], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(padded[1], plain[1], rtol=1e-5, atol=1e-5)
+    assert len(padded[2]) == len(plain[2])
+    for a, b in zip(padded[2], plain[2]):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5)
+
+
+def test_fit_attention_bias_shapes():
+    bias = torch.zeros(2, 4, N_TOK, N_TOK)
+    out = gt_model.fit_attention_bias(bias, torch.float16, 2)
+    assert out.shape == (2, 4, N_TOK + 2, N_TOK + 2) and out.dtype == torch.float16
+    assert torch.isinf(out[:, :, :N_TOK, N_TOK:]).all() and (out[:, :, :N_TOK, N_TOK:] < 0).all()  # 本物の行からは、埋めたキーを隠す
+    assert (out[:, :, :N_TOK, :N_TOK] == 0).all() and (out[:, :, N_TOK:, :N_TOK] == 0).all()
+    key_mask = torch.zeros(2, 1, 1, N_TOK)  # バイアスなしで空きの席のマスクだけのとき
+    assert gt_model.fit_attention_bias(key_mask, None, 2).shape == (2, 1, 1, N_TOK + 2)
+    assert gt_model.fit_attention_bias(bias, None, 0) is bias
+
+
 def test_padding_seats_do_not_matter():
     n = 3
     model = make_model(n)

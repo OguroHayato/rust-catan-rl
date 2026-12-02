@@ -404,3 +404,16 @@ JSettlers … pycatan/src/jsettler_state.rs が JSettlers の状態からエン�
   - 学習済みの重み（state_dict）の形は変わらない
 - Mac の CPU（学習 64局面）：学習の1回が 177.8 → 117.9 ms（1.51倍速い）。`embedding_dense_backward` は 35% → 4.5%。GPU での効果はサーバーで測る
 
+- サーバー（2080 Ti）：学習の1回が 337 → 167 ms（2.0倍）、推論はほぼ同じ（143 → 137 ms）。2時間の学習（`gt_notrade_speed_v2`）で更新 490回/時、16万回で約12.7日（`script/compare_speed.py`）。推論・learner とも忙しさ 0.9 以上
+
+### 高速化：fp16 で速い注意の計算を使う（2026-12-02）
+
+- SDPA はバイアス付きの注意を、条件が合えば速い計算（EFFICIENT_ATTENTION）、合わなければ遅い計算（MATH：行列の積と softmax を別々に）で行う。今までは常に MATH だった
+- `script/check_sdpa.py`（2080 Ti、1024局面、注意1層の順伝播＋逆伝播、バイアスの勾配あり）：
+  - fp32：MATH 20.4 ms、EFFICIENT 27.2 ms（fp32 では EFFICIENT のほうが遅い）
+  - fp16 でバイアスが fp32 のまま：EFFICIENT は使えない（`invalid dtype for bias - should match query's dtype`）。autocast の中でもバイアスは fp32 のまま残るので、これまでの fp16 は MATH で動き、速くならなかった
+  - fp16 でバイアスも fp16：長さ150で 10.9 ms、**152 で 8.1 ms**（160 も 8.2 ms）。MATH（約22 ms）の約2.7倍速い
+  - MATH のまま長さを 16 の倍数にしても速くならない（計算が増えるぶん遅い）
+- **変えたこと**：fp16・bf16 の autocast（CUDA）のときだけ、`encode` でバイアスを1回だけ autocast の型にし、トークンを 150 → 152 に埋める（`attention_layout`、`fit_attention_bias`）。埋めたトークンはキーとして隠し（-1e9、fp16 では -inf）、エンコーダの最後で取り除く。fp32 と CPU・ONNX の書き出しでは何もしないので、今までと同じ計算
+  - 埋めても出力・勾配が同じことを `tests/test_gt_model.py::test_attention_padding_keeps_outputs` で確かめる（CPU で埋める処理だけを強制）
+- fp16 で本番を回すかは、短い学習で損失・NaN を見てから決める（CLAUDE.md の「fp16 で勝率が落ちた報告」。本家は bf16 で学習していた）。比べるときは Xdim も fp16 にそろえる
