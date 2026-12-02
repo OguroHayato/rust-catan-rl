@@ -417,3 +417,6 @@ JSettlers … pycatan/src/jsettler_state.rs が JSettlers の状態からエン�
 - **変えたこと**：fp16・bf16 の autocast（CUDA）のときだけ、`encode` でバイアスを1回だけ autocast の型にし、トークンを 150 → 152 に埋める（`attention_layout`、`fit_attention_bias`）。埋めたトークンはキーとして隠し（-1e9、fp16 では -inf）、エンコーダの最後で取り除く。fp32 と CPU・ONNX の書き出しでは何もしないので、今までと同じ計算
   - 埋めても出力・勾配が同じことを `tests/test_gt_model.py::test_attention_padding_keeps_outputs` で確かめる（CPU で埋める処理だけを強制）
 - fp16 で本番を回すかは、短い学習で損失・NaN を見てから決める（CLAUDE.md の「fp16 で勝率が落ちた報告」。本家は bf16 で学習していた）。比べるときは Xdim も fp16 にそろえる
+- 2026-12-02 サーバーで `profile_gt.py`：上の変更だけでは fp16 でも EFFICIENT が選ばれなかった（注意の層 14.3 → 13.5 ms、強制すると「No available kernel」）。原因はバイアスのメモリの並び：`_attention_bias` は [H, L, L] を permute して作るので、結果はヘッドの軸がいちばん内側（channels-last と同じ、stride (L·L·H, 1, L·H, H)）。`F.pad` も `.to()` もこの並びを保つので、最後の軸の stride が 1 にならず、EFFICIENT の条件を満たさない（単体の check_sdpa はバイアスを素直な並びで作ったので動いた）
+  - `fit_attention_bias` で fp16 にするとき、並びも素直な順（`torch.contiguous_format`）にする。fp32 は変えない（EFFICIENT は fp32 では MATH より遅い）
+  - モデルの中で SDPA に渡る q・k・v・バイアスの型・stride と、EFFICIENT が動くかを調べる `python script/check_sdpa.py --model` を追加

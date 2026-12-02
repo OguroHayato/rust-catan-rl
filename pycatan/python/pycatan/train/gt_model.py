@@ -202,12 +202,17 @@ def attention_layout(device):
 
 def fit_attention_bias(bias, dtype, pad):
     """バイアス [.., L, L]（または [.., 1, L]）を、埋めたトークンの分だけ広げ、dtype にする。
-    埋めたトークンはキーとして隠す（列に _MASK）。埋めたトークンの行（クエリ）は 0 で埋める（出力は捨てる）。"""
+    埋めたトークンはキーとして隠す（列に _MASK）。埋めたトークンの行（クエリ）は 0 で埋める（出力は捨てる）。
+
+    dtype を指定したときは、メモリの並びも素直な順（最後の軸が連続）にする。_attention_bias の結果は
+    [H, L, L] を permute して作るので、ヘッドの軸がいちばん内側の並び（channels-last と同じ。stride が
+    (L*L*H, 1, L*H, H)）になっていて、そのままだと EFFICIENT_ATTENTION が使えない（最後の軸の stride が 1 でない）。
+    fp32 では並びを変えない（EFFICIENT は fp32 では MATH より遅いので、今までどおり MATH で動かす）。"""
     if pad:
         bias = F.pad(bias, (0, pad), value=_MASK)
         if bias.shape[-2] > 1:
             bias = F.pad(bias, (0, 0, 0, pad), value=0.0)
-    return bias if dtype is None else bias.to(dtype)
+    return bias if dtype is None else bias.to(dtype, memory_format=torch.contiguous_format)
 
 
 # ------------------------------------------------------------------ モデル

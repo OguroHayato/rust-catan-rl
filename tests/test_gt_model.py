@@ -247,6 +247,15 @@ def test_fit_attention_bias_shapes():
     bias = torch.zeros(2, 4, N_TOK, N_TOK)
     out = gt_model.fit_attention_bias(bias, torch.float16, 2)
     assert out.shape == (2, 4, N_TOK + 2, N_TOK + 2) and out.dtype == torch.float16
+    assert out.is_contiguous()
+    # モデルのバイアスはヘッドの軸が内側の並び。fp16 にするときは素直な並びに直す（速い注意の条件）
+    model = make_model(4)
+    tokens, _ = sample_tokens(4, steps=50)
+    key_mask = torch.zeros(tokens.shape[0], 1, 1, N_TOK)
+    raw = model._attention_bias(0, model.owner_relations(tokens), key_mask)
+    fitted = gt_model.fit_attention_bias(raw, torch.bfloat16, 2)
+    assert fitted.is_contiguous() and fitted.stride(-1) == 1
+    torch.testing.assert_close(fitted[:, :, :N_TOK, :N_TOK].float(), raw, rtol=1e-2, atol=1e-2)
     assert torch.isinf(out[:, :, :N_TOK, N_TOK:]).all() and (out[:, :, :N_TOK, N_TOK:] < 0).all()  # 本物の行からは、埋めたキーを隠す
     assert (out[:, :, :N_TOK, :N_TOK] == 0).all() and (out[:, :, N_TOK:, :N_TOK] == 0).all()
     key_mask = torch.zeros(2, 1, 1, N_TOK)  # バイアスなしで空きの席のマスクだけのとき

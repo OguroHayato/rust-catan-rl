@@ -54,12 +54,73 @@ def make(B, H, L, dh, dtype, bias_dtype, bias_grad, train, device):
     return q, k, v, bias
 
 
+def describe(t):
+    return f"{str(t.dtype).replace('torch.', '')} {tuple(t.shape)} stride={t.stride()} contiguous={t.is_contiguous()}"
+
+
+def try_efficient(q, k, v, bias):
+    """EFFICIENT を強制して順伝播＋逆伝播。動けば '動く'、動かなければ PyTorch の警告（理由）。"""
+    q, k, v = (t.detach().requires_grad_(True) for t in (q, k, v))
+    bias = bias.detach().requires_grad_(bias.requires_grad) if bias is not None else None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            run(SDPBackend.EFFICIENT_ATTENTION, q, k, v, bias, True)
+            return "動く"
+        except RuntimeError as e:
+            msgs = [str(w.message).replace("\n", " ") for w in caught] or [str(e).splitlines()[0]]
+            return "使えない: " + " / ".join(m[:200] for m in msgs[:4])
+
+
+def check_model(batch):
+    """GT のモデルの中で実際に SDPA に渡している q・k・v・バイアスを、fp16 の autocast の中で取り出し、
+    そのまま／contiguous にしたものなどで EFFICIENT が動くかを調べる（単体の check では動くのに、
+    profile_gt.py ではモデルの中で「使えない」になったため）。"""
+    from pycatan.train import gt_model
+
+    captured = []
+    original = F.scaled_dot_product_attention
+
+    def spy(q, k, v, attn_mask=None, **kw):
+        if not captured:
+            captured.append((q, k, v, attn_mask, torch.is_autocast_enabled("cuda")))
+        return original(q, k, v, attn_mask=attn_mask, **kw)
+
+    model = gt_model.CatanGTModel({"num_players": 4}).cuda().train()
+    tokens = torch.zeros(batch, gt_model.N_TOKENS, gt_model.N_FEATURES, device="cuda")
+    tokens[:, gt_model.S0:gt_model.S0 + 4, 0] = 1
+    tokens[:, gt_model.V0:gt_model.E0, 0] = -1  # 頂点・辺は持ち主なし
+    tokens[:, gt_model.E0:gt_model.S0, 0] = -1
+    gt_model.F.scaled_dot_product_attention = spy
+    try:
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            layout = gt_model.attention_layout(tokens.device)
+            logits, win, _ = model(tokens)
+    finally:
+        gt_model.F.scaled_dot_product_attention = original
+    q, k, v, bias, autocast_on = captured[0]
+    print(f"\n== モデルの中の SDPA（fp16 の autocast、{batch}局面）")
+    print(f"  attention_layout: {layout}  autocast: {autocast_on}")
+    for name, t in (("q", q), ("k", k), ("v", v), ("bias", bias)):
+        print(f"  {name:5}{describe(t)}  requires_grad={t.requires_grad}")
+    print(f"  {'そのまま':28}{try_efficient(q, k, v, bias)}")
+    print(f"  {'q・k・v を contiguous':28}{try_efficient(q.contiguous(), k.contiguous(), v.contiguous(), bias)}")
+    print(f"  {'bias を contiguous':28}{try_efficient(q, k, v, bias.contiguous())}")
+    print(f"  {'両方 contiguous':28}{try_efficient(q.contiguous(), k.contiguous(), v.contiguous(), bias.contiguous())}")
+    print(f"  {'bias の勾配なし':28}{try_efficient(q, k, v, bias.detach())}")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--batch", type=int, default=1024)
     p.add_argument("--reps", type=int, default=10)
+    p.add_argument("--model", action="store_true", help="GT のモデルの中の SDPA の入力だけを調べる")
     args = p.parse_args()
     device = "cuda"
+    if args.model:
+        print(f"{torch.cuda.get_device_name()}  torch {torch.__version__}")
+        check_model(args.batch)
+        return
     print(f"{torch.cuda.get_device_name()}  torch {torch.__version__}  B={args.batch} H=4 dh=16")
     print(f"{'精度':6}{'バイアス':10}{'L':>5}{'勾配':>5}  {'EFFICIENT':>12}{'MATH':>10}  理由（動かなかったとき）")
 
