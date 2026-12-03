@@ -72,9 +72,12 @@ def episode_reward(config, winner=None, vp_diff=None):
     GT の経路（model_type=gt）は --gt_reward で選ぶ（docs/graph_obs_design.md 5-3）：
     - xdim（既定）：Xdim の報酬を 0.75/(n-1) だけ上にずらす。4人戦では勝者 1、他 0（＋勝利点の差の項）、
       打ち切り -1/12。終局にだけ与えて γ=1 なので、アドバンテージは Xdim と同じ
-    - win：勝者 1、他 0 だけ。打ち切りは全員 0"""
+    - win：勝者 1、他 0 だけ。打ち切りは全員 0
+    ただし --gt_value tanh（価値を Xdim と同じ形にする）のときは、報酬も Xdim とまったく同じにする（ずらさない）"""
     n = config["num_players"]
     gt_mode = config.get("gt_reward", "xdim") if config.get("model_type", "xdim") == "gt" else None
+    if gt_mode is not None and config.get("gt_value", "winprob") == "tanh":
+        gt_mode = None
     if gt_mode == "win":
         reward = np.zeros(n, dtype=np.float32)
         if winner is not None:
@@ -1494,6 +1497,8 @@ if __name__ == "__main__":
                         help="関係・距離のバイアスを全層で共有するか、層ごとに持つか")
     parser.add_argument("--gt_reward", type=str, default="xdim", choices=["xdim", "win"],
                         help="GT の報酬。xdim：Xdim と同じ学習の信号（0.75/(n-1) ずらす）、win：勝者 1・他 0・打ち切り 0")
+    parser.add_argument("--gt_value", type=str, default="winprob", choices=["winprob", "tanh"],
+                        help="GT の価値。winprob：各席の勝率（シグモイド）、tanh：Xdim と同じ形の1つの値（報酬も Xdim とまったく同じになる）")
 
     parser.add_argument("--archive_size", type=int, default=16, help="InferenceServerアーカイブモデル数")
     parser.add_argument("--archive_slot_size", type=int, default=16, help="InferenceServerアーカイブスロット数")
@@ -1610,6 +1615,8 @@ if __name__ == "__main__":
             problems.append("--trade_deactivated が必要（GT はプレイヤー間の交易の頭を持たない）")
         if args.simple_ppo or args.omit_rpv:
             problems.append("--simple_ppo・--omit_rpv とは一緒に使えない")
+        if args.gt_value == "tanh" and args.gt_reward == "win":
+            problems.append("--gt_value tanh は Xdim と同じ報酬を使うので、--gt_reward win とは一緒に使えない")
         if problems:
             parser.error("--model_type gt: " + "、".join(problems))
         args.policy_model_class = "CatanGTPolicy"

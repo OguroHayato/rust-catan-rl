@@ -90,3 +90,10 @@ def test_gt_reward_win_mode(train):
     cfg = {**BASE, "model_type": "gt", "gt_reward": "win"}
     assert np.allclose(train.episode_reward(cfg, winner=1, vp_diff=VP_DIFF), [0, 1, 0, 0])
     assert np.allclose(train.episode_reward(cfg), [0, 0, 0, 0])
+
+
+def test_gt_reward_with_tanh_value(train):
+    """--gt_value tanh（価値を Xdim と同じ形にする）では、報酬も Xdim とまったく同じ（ずらさない）。"""
+    cfg = {**BASE, "model_type": "gt", "gt_value": "tanh"}
+    assert np.allclose(train.episode_reward(cfg, winner=2, vp_diff=VP_DIFF), train.episode_reward(BASE, winner=2, vp_diff=VP_DIFF))
+    assert np.allclose(train.episode_reward(cfg), [-1 / 3] * 4)

@@ -219,7 +219,12 @@ def fit_attention_bias(bias, dtype, pad):
 class CatanGTModel(nn.Module):
     """GT のモデル。config のキーは docs/gt_model_spec.md 2節。
 
-    forward(tokens) -> (logits [B, 19n+298], win_probs [B, n], None)
+    forward(tokens) -> (logits [B, 19n+298], values, None)
+
+    values は config["gt_value"] で変わる：
+    - "winprob"（既定）：各席の勝率 [B, n]（シグモイド、初期値 1/n。docs/graph_obs_design.md 5節）
+    - "tanh"：Xdim と同じ形の価値 [B, 1]（自分の席の表現から 2層の MLP と tanh で −1〜1。
+      Xdim の value_head と同じ作り・同じパラメータ数）。価値の出し方まで Xdim とそろえて比べるため（2026-12-03）
     """
 
     def __init__(self, config):
@@ -232,6 +237,8 @@ class CatanGTModel(nn.Module):
         d, H, L = size["d_model"], size["n_heads"], size["n_layers"]
         bias_mode = config.get("gt_bias", "shared")
         assert bias_mode in ("shared", "per_layer")
+        self.value_mode = config.get("gt_value", "winprob")
+        assert self.value_mode in ("winprob", "tanh")
 
         self.num_players = n
         self.d_model = d
@@ -273,10 +280,15 @@ class CatanGTModel(nn.Module):
         self.edge_head = nn.Linear(d, 1)  # 道
         self.thief_head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, 1))  # [タイル, 奪う相手の席]
         self.other_head = nn.Sequential(nn.Linear(4 * d, d), nn.GELU(), nn.Linear(d, N_OTHER_ACTIONS))
-        # 価値：各席の勝率。初期値が 1/n になるようにする（重み0、バイアス logit(1/n)）
-        self.value_head = nn.Linear(d, 1)
-        nn.init.zeros_(self.value_head.weight)
-        nn.init.constant_(self.value_head.bias, math.log(1.0 / (n - 1)))
+        if self.value_mode == "winprob":
+            # 価値：各席の勝率。初期値が 1/n になるようにする（重み0、バイアス logit(1/n)）
+            self.value_head = nn.Linear(d, 1)
+            nn.init.zeros_(self.value_head.weight)
+            nn.init.constant_(self.value_head.bias, math.log(1.0 / (n - 1)))
+        else:
+            # Xdim（model.py の CatanXDimModel.value_head）と同じ作り：線形 d→d、ReLU、線形 d→1、tanh。
+            # Xdim はスカラーの流れ（64次元）から出す。GT では自分の席のトークン（64次元）から出す
+            self.value_head = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, 1))
 
     # ---------------------------------------------------------------- R
     def owner_relations(self, tokens):
@@ -382,7 +394,8 @@ class CatanGTModel(nn.Module):
 
     # ---------------------------------------------------------------- 出力の頭
     def heads(self, h, tokens):
-        """(logits [B, 19n+298], win_probs [B, n])。行動の並びは docs/graph_obs_design.md 4節。"""
+        """(logits [B, 19n+298], values)。values は winprob なら [B, n]、tanh なら [B, 1]（クラスの説明）。
+        行動の並びは docs/graph_obs_design.md 4節。"""
         n = self.num_players
         B = h.shape[0]
         h_tile, h_vertex, h_edge = h[:, T0:V0], h[:, V0:E0], h[:, E0:S0]
@@ -404,12 +417,15 @@ class CatanGTModel(nn.Module):
         other = self.other_head(g)
 
         logits = torch.cat([thief, road, build, other], dim=1)
-        win_probs = torch.sigmoid(self.value_head(h_seat).squeeze(-1))  # [B, n]
-        return logits, win_probs
+        if self.value_mode == "winprob":
+            values = torch.sigmoid(self.value_head(h_seat).squeeze(-1))  # [B, n]
+        else:
+            values = torch.tanh(self.value_head(h_seat[:, 0]))  # [B, 1]
+        return logits, values
 
     def forward(self, tokens):
-        logits, win_probs = self.heads(self.encode(tokens), tokens)
-        return logits, win_probs, None  # 交易なし（docs/graph_obs_design.md 4節の T2）
+        logits, values = self.heads(self.encode(tokens), tokens)
+        return logits, values, None  # 交易なし（docs/graph_obs_design.md 4節の T2）
 
 
 class GTExportWrapper(nn.Module):
@@ -425,15 +441,16 @@ class GTExportWrapper(nn.Module):
 
 
 def export_onnx(model, filename, opset_version=17):
-    """入力名 tokens（バッチの軸は dynamic）、出力名 logits・win_probs で書き出す。"""
+    """入力名 tokens（バッチの軸は dynamic）、出力名 logits と、win_probs（gt_value=winprob）か value（tanh）で書き出す。"""
     model = model.eval()
     device = next(model.parameters()).device
     dummy = torch.zeros(2, N_TOKENS, N_FEATURES, device=device)
     dummy[:, S0:S0 + model.num_players, 0] = 1  # 有効な席
+    value_name = "win_probs" if model.value_mode == "winprob" else "value"
     torch.onnx.export(
         GTExportWrapper(model), (dummy,), filename,
-        input_names=["tokens"], output_names=["logits", "win_probs"],
-        dynamic_axes={"tokens": {0: "batch"}, "logits": {0: "batch"}, "win_probs": {0: "batch"}},
+        input_names=["tokens"], output_names=["logits", value_name],
+        dynamic_axes={"tokens": {0: "batch"}, "logits": {0: "batch"}, value_name: {0: "batch"}},
         opset_version=opset_version,
     )
 
@@ -444,8 +461,9 @@ class CatanGTPolicy(nn.Module):
     train.py は Xdim のモデルと同じく model(boards, flats) -> (logits, value, trade_logits) で呼ぶ。
     - boards：トークンの行列 [B, 150, 33]（obs_format="graph" のとき current_boards に入るもの）
     - flats：使わない（Xdim と同じ受け渡しの形を保つために受け取るだけ）
-    - value：自分の席（席0）の勝率 [B, 1]。GAE と価値の MSE に、Xdim の価値の代わりに使う
-      （docs/graph_obs_design.md 5-1）。他の席の勝率は今は学習に使わない（5-2、補助の損失は未実装）
+    - value [B, 1]：gt_value=winprob（既定）なら自分の席（席0）の勝率。GAE と価値の MSE に、Xdim の価値の
+      代わりに使う（docs/graph_obs_design.md 5-1）。他の席の勝率は今は学習に使わない（5-2、補助の損失は未実装）。
+      gt_value=tanh なら Xdim と同じ形の価値（−1〜1）
     - trade_logits：None（交易なし。4節の T2）
     """
 
@@ -454,5 +472,5 @@ class CatanGTPolicy(nn.Module):
         self.gt = CatanGTModel(config)
 
     def forward(self, boards, flats=None):
-        logits, win_probs, _ = self.gt(boards)
-        return logits, win_probs[:, :1], None
+        logits, values, _ = self.gt(boards)
+        return logits, values[:, :1], None

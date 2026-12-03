@@ -408,3 +408,35 @@ def test_onnx_matches_pytorch(tmp_path):
         logits, win, _ = model(tokens)
     np.testing.assert_allclose(out_logits, logits.numpy(), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(out_win, win.numpy(), atol=1e-4, rtol=1e-4)
+
+
+def test_tanh_value_matches_xdim_head(tmp_path):
+    """gt_value=tanh：価値は Xdim と同じ形（[B, 1]、−1〜1）で、頭の作り・パラメータ数も Xdim の value_head と同じ
+    （価値の出し方までそろえて比べるため、2026-12-03）。ONNX の書き出しでは出力名が value になる。"""
+    model = make_model(4, gt_value="tanh")
+    tokens, _ = sample_tokens(4)
+    with torch.no_grad():
+        logits, value, trade = model(tokens)
+    assert logits.shape == (tokens.shape[0], action_dim(4)) and trade is None
+    assert value.shape == (tokens.shape[0], 1)
+    assert (value.abs() < 1).all() and value.std() > 0  # 乱数の初期値なので、局面ごとに違う値
+
+    # Xdim の value_head（pycatan/train/model.py、scalar_hidden_dim=64）と同じ作り
+    xdim_value_head = torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.ReLU(), torch.nn.Linear(64, 1))
+    count = lambda m: sum(p.numel() for p in m.parameters())
+    assert count(model.value_head) == count(xdim_value_head)
+    assert [type(m) for m in model.value_head] == [type(m) for m in xdim_value_head]
+
+    policy = gt_model.CatanGTPolicy({"num_players": 4, "gt_value": "tanh"}).eval()
+    with torch.no_grad():
+        _, v, _ = policy(tokens[:3])
+    assert v.shape == (3, 1)
+
+    ort = pytest.importorskip("onnxruntime")
+    path = str(tmp_path / "gt_tanh.onnx")
+    gt_model.export_onnx(model, path)
+    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    assert [o.name for o in sess.get_outputs()] == ["logits", "value"]
+    out_logits, out_value = sess.run(None, {"tokens": tokens.numpy()})
+    np.testing.assert_allclose(out_logits, logits.numpy(), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(out_value, value.numpy(), atol=1e-4, rtol=1e-4)
