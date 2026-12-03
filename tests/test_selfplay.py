@@ -1,0 +1,54 @@
+"""自己対戦の記録（pycatan/selfplay.py、script/record_selfplay.py）のテスト。
+
+記録の1手ごとの手と席が、棋譜（GameHistory）から作り直した局面の手と手番のプレイヤーに一致することを確かめる。
+これが崩れると、記録から局面を作り直して分析できなくなる。
+"""
+
+import glob
+from importlib import resources
+
+import numpy as np
+import pytest
+
+pytest.importorskip("pycatan")
+pytest.importorskip("onnxruntime")
+from pycatan import selfplay  # noqa: E402
+
+ROOT = resources.files("pycatan")
+
+
+def run(tmp_path, trade, games=4, num_envs=2):
+    agent = selfplay.Agent(str(ROOT / "main_model.onnx"), str(ROOT / "trade_model.onnx"), trade=trade)
+    summary = selfplay.run_selfplay(agent, str(tmp_path), games=games, num_envs=num_envs, trade=trade,
+                                    seed=5, shard_size=3, log=None)
+    files = sorted(glob.glob(str(tmp_path / "records_*.msgpack.zst")))
+    return summary, [g for f in files for g in selfplay.load_records(f)]
+
+
+@pytest.mark.parametrize("trade", [False, True])
+def test_records_match_replay(tmp_path, trade):
+    summary, games = run(tmp_path, trade, games=2 if trade else 4)
+    assert summary["games"] == len(games) and summary["shards"] == (1 if trade else 2)
+    for g in games:
+        steps = g["steps"]
+        T = len(steps["action"])
+        assert all(len(v) == T for v in steps.values())
+        assert steps["top_actions"].shape == (T, selfplay.TOP_K)
+        assert set(np.unique(steps["seat"]).tolist()) == {0, 1, 2, 3}
+        for t in range(T):
+            obs = selfplay.replay_step(g["history"], t)
+            assert obs[3] == steps["seat"][t] and obs[4] == steps["action"][t], t
+        with pytest.raises(BaseException):  # 棋譜の長さは記録の手数と同じ
+            selfplay.replay_step(g["history"], T)
+        if not g["truncated"]:
+            assert g["winner"] == g["summary"]["winner"] == selfplay.replay_step(g["history"], 0)[5]
+            assert g["vps"][g["winner"]] >= 10
+        # 確率・エントロピーの値の範囲
+        assert np.all(steps["chosen_prob"] > 0) and np.all(steps["chosen_prob"] <= 1.001)
+        assert np.all(steps["entropy"] >= -1e-3)
+        assert np.all(np.diff(steps["top_probs"].astype(np.float32), axis=1) <= 1e-3)  # 上位の順
+    proposes = sum(int((g["steps"]["action"] >= 373).sum()) for g in games)
+    if trade:
+        assert proposes > 0  # 交易ありでは提案が出る
+    else:
+        assert proposes == 0
