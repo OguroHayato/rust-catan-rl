@@ -328,23 +328,30 @@ class CatanGTModel(nn.Module):
         x_global = self.global_embed(t[:, G0:G0 + 1, :N_GLOBAL_FEATURES] / self.global_scale)
         return torch.cat([x_tile, x_vertex, x_edge, x_seat, x_global], dim=1)
 
-    def _attention_bias(self, index, owner, key_mask):
-        """[B, H, 150, 150] = rel_bias[R] + dist_bias[D] + 空きの席のマスク。
+    def _attention_bias(self, index, owner, key_mask, dtype=None, pad=0):
+        """[B, H, 150+pad, 150+pad] = rel_bias[R] + dist_bias[D] + 空きの席のマスク（dtype と pad は attention_layout）。
 
         R の大部分（盤面の隣接、手番の前後、全体）と D は全局面で同じなので、その部分のバイアス [H, L, L] は
         1回だけ表から引いて全局面で共有し、局面ごとに変わる所有の部分（[B, H, 126, 4] と [B, H, 4, 126]）だけを
         引いて上書きする。値は _attention_bias_reference（R 全体を表から引く素直な作り）と同じ。
         R 全体 [B, 150, 150] を表から引くと、その逆伝播（表の勾配を足し集める処理）が学習の時間の大半を占めたため
         （docs/graph_obs_design.md 8節、script/profile_gt.py）。
+
+        埋め（pad）と型（dtype）は、局面ごとに広げる前の小さな [H, L, L] のうちに済ませ、[B, H, L, L] は
+        最初から最後の軸が連続した並びで1回だけ作る。以前は [B, H, L, L] を fp32・ヘッドが最内の並びで作ってから
+        埋め・型・並びを直していて、その変換（copy_）が fp16 の学習の1回の約18%を占めた（2026-12-03）。
+        key_mask [B, 1, 1, L] は席の列（S0:G0）だけが 0 でない（空きの席）ので、その列にだけ足す。
         """
         to_seat, from_seat = owner
         emb_r, emb_d = self.rel_bias[index], self.dist_bias[index]
         dist = emb_d(self.distance)  # [L, L, H]
         shared = (emb_r(self.static_relations) + dist).permute(2, 0, 1)  # [H, L, L]
-        bias = shared.unsqueeze(0).expand(to_seat.shape[0], -1, -1, -1).clone()  # [B, H, L, L]
+        shared = fit_attention_bias(shared, dtype, pad)  # [H, L+pad, L+pad]
+        bias = shared.unsqueeze(0).expand(to_seat.shape[0], -1, -1, -1).contiguous()  # [B, H, L+pad, L+pad]
         bias[:, :, V0:S0, S0:G0] = (emb_r(to_seat) + dist[V0:S0, S0:G0]).permute(0, 3, 1, 2)
         bias[:, :, S0:G0, V0:S0] = (emb_r(from_seat) + dist[S0:G0, V0:S0]).permute(0, 3, 1, 2)
-        return bias + key_mask
+        bias[..., S0:G0] += key_mask[..., S0:G0]  # fp16 では -1e9 が -inf になる（以前と同じ）
+        return bias
 
     def _attention_bias_reference(self, index, relations, key_mask):
         """素直な作り（テストで _attention_bias と比べる用）。relations は relation_matrix の R [B, 150, 150]。"""
@@ -366,9 +373,9 @@ class CatanGTModel(nn.Module):
         dtype, pad = attention_layout(tokens.device)
         if pad:
             x = F.pad(x, (0, 0, 0, pad))
-        shared = fit_attention_bias(self._attention_bias(0, owner, key_mask), dtype, pad) if self.shared_bias else None
+        shared = self._attention_bias(0, owner, key_mask, dtype, pad) if self.shared_bias else None
         for i, layer in enumerate(self.layers):
-            bias = shared if self.shared_bias else fit_attention_bias(self._attention_bias(i, owner, key_mask), dtype, pad)
+            bias = shared if self.shared_bias else self._attention_bias(i, owner, key_mask, dtype, pad)
             context = x[:, G0]  # 変調のフックに渡す（今は使わない）
             x = layer(x, bias, context)
         return self.final_ln(x[:, :N_TOKENS])

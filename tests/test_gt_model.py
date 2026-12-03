@@ -248,19 +248,42 @@ def test_fit_attention_bias_shapes():
     out = gt_model.fit_attention_bias(bias, torch.float16, 2)
     assert out.shape == (2, 4, N_TOK + 2, N_TOK + 2) and out.dtype == torch.float16
     assert out.is_contiguous()
-    # モデルのバイアスはヘッドの軸が内側の並び。fp16 にするときは素直な並びに直す（速い注意の条件）
-    model = make_model(4)
-    tokens, _ = sample_tokens(4, steps=50)
-    key_mask = torch.zeros(tokens.shape[0], 1, 1, N_TOK)
-    raw = model._attention_bias(0, model.owner_relations(tokens), key_mask)
-    fitted = gt_model.fit_attention_bias(raw, torch.bfloat16, 2)
-    assert fitted.is_contiguous() and fitted.stride(-1) == 1
-    torch.testing.assert_close(fitted[:, :, :N_TOK, :N_TOK].float(), raw, rtol=1e-2, atol=1e-2)
     assert torch.isinf(out[:, :, :N_TOK, N_TOK:]).all() and (out[:, :, :N_TOK, N_TOK:] < 0).all()  # 本物の行からは、埋めたキーを隠す
     assert (out[:, :, :N_TOK, :N_TOK] == 0).all() and (out[:, :, N_TOK:, :N_TOK] == 0).all()
     key_mask = torch.zeros(2, 1, 1, N_TOK)  # バイアスなしで空きの席のマスクだけのとき
     assert gt_model.fit_attention_bias(key_mask, None, 2).shape == (2, 1, 1, N_TOK + 2)
     assert gt_model.fit_attention_bias(bias, None, 0) is bias
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float16, torch.bfloat16])
+def test_attention_bias_layout_matches_reference(dtype):
+    """fp16 の速い注意のために、バイアスを埋め・型・並びを先に済ませて作っても（2026-12-03）、
+    素直な作りを埋めて型を変えたものと、本物の行（クエリ）で値も勾配も同じ。並びは最後の軸が連続（速い注意の条件）。"""
+    n = 3  # 空きの席があるとき
+    model = make_model(n)
+    g = torch.Generator().manual_seed(4)
+    with torch.no_grad():
+        for emb in list(model.rel_bias) + list(model.dist_bias):
+            emb.weight.copy_(torch.randn(emb.weight.shape, generator=g))
+    tokens, _ = sample_tokens(n, steps=300)
+    key_mask = torch.zeros(tokens.shape[0], 1, 1, N_TOK)
+    key_mask[:, :, :, S0 + n:S0 + 4] = -1e9
+    fast = model._attention_bias(0, model.owner_relations(tokens), key_mask, dtype, 2)
+    ref = gt_model.fit_attention_bias(model._attention_bias_reference(0, model.relation_matrix(tokens), key_mask), dtype, 2)
+    assert fast.shape == (tokens.shape[0], 4, N_TOK + 2, N_TOK + 2) and fast.dtype == (dtype or torch.float32)
+    assert fast.is_contiguous()
+    torch.testing.assert_close(fast[:, :, :N_TOK], ref[:, :, :N_TOK], rtol=0, atol=1e-6)
+    if dtype == torch.float16:  # 空きの席は -1e9 → fp16 では -inf（以前と同じ）
+        assert torch.isinf(fast[:, :, :N_TOK, S0 + n:S0 + 4]).all()
+    if dtype is not None:
+        return
+    grads = []
+    for b in (fast, ref):
+        model.zero_grad()
+        w = torch.linspace(-1, 1, b[:, :, :N_TOK].numel()).reshape(b[:, :, :N_TOK].shape)
+        (b[:, :, :N_TOK] * w).sum().backward()
+        grads.append(torch.cat([model.rel_bias[0].weight.grad.flatten(), model.dist_bias[0].weight.grad.flatten()]))
+    torch.testing.assert_close(grads[0], grads[1], rtol=1e-4, atol=1e-4)
 
 
 def test_padding_seats_do_not_matter():

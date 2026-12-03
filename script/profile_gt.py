@@ -9,7 +9,8 @@
   1. 部品ごとの時間：所有の関係の組み立て、埋め込み、注意のバイアスの組み立て、各層、出力の頭、逆伝播、Adam の1歩
   2. torch.profiler：時間のかかった演算の上位
   3. 作りを変えたらどれだけ速くなるかの見込み（その場でモデルの関数を差し替えて測る。学習の結果とは無関係）
-     - 以前の作り（R 全体 [B, 150, 150] を表から引く。2026-11-30 に今の作りに変えた。出力が同じことも確かめる）
+     - 2026-12-03 より前の作り（バイアス [B, H, L, L] を fp32 で作ってから、埋め・fp16・並びを直す）
+     - 2026-11-30 より前の作り（R 全体 [B, 150, 150] を表から引く。出力が同じことも確かめる）
      - バイアスなし（R・D を使わない。速さの上限の目安）
      - バイアスを全局面で1つ [1, H, 150, 150] にする（所有の関係を入れない。速さの目安）
      - 層の数 2・6（1層あたりの時間）
@@ -105,9 +106,8 @@ def stage_times(model, tokens, prec, device, reps):
         valid[:, S0:G0] = tokens[:, S0:G0, 0] > 0
         key_mask = torch.zeros(valid.shape, dtype=x.dtype, device=device).masked_fill(~valid, -1e9)[:, None, None, :]
         dtype, pad = attention_layout(tokens.device)  # fp16 ではバイアスを fp16 にし、トークンを埋める（encode と同じ）
-        t["注意のバイアスの組み立て"] = timeit(
-            lambda: fit_attention_bias(model._attention_bias(0, owner, key_mask), dtype, pad), device, reps)
-        bias = fit_attention_bias(model._attention_bias(0, owner, key_mask), dtype, pad)
+        t["注意のバイアスの組み立て"] = timeit(lambda: model._attention_bias(0, owner, key_mask, dtype, pad), device, reps)
+        bias = model._attention_bias(0, owner, key_mask, dtype, pad)
         x = F.pad(x, (0, 0, 0, pad)) if pad else x
         for i, layer in enumerate(model.layers):
             t[f"層 {i}"] = timeit(lambda layer=layer, x=x: layer(x, bias, x[:, G0]), device, reps)
@@ -148,22 +148,39 @@ def variant_old(model):
         return r
 
     model.owner_relations = full_relations
-    model._attention_bias = model._attention_bias_reference
+    model._attention_bias = lambda index, relations, key_mask, dtype=None, pad=0: fit_attention_bias(
+        model._attention_bias_reference(index, relations, key_mask), dtype, pad)
+
+
+def variant_fit_after(model):
+    """2026-12-03 より前の作り：[B, H, L, L] を fp32・ヘッドが最内の並びで作ってから、埋め・型・並びを直す。"""
+
+    def bias(index, owner, key_mask, dtype=None, pad=0):
+        to_seat, from_seat = owner
+        emb_r, emb_d = model.rel_bias[index], model.dist_bias[index]
+        dist = emb_d(model.distance)
+        shared = (emb_r(model.static_relations) + dist).permute(2, 0, 1)
+        b = shared.unsqueeze(0).expand(to_seat.shape[0], -1, -1, -1).clone()
+        b[:, :, V0:S0, S0:G0] = (emb_r(to_seat) + dist[V0:S0, S0:G0]).permute(0, 3, 1, 2)
+        b[:, :, S0:G0, V0:S0] = (emb_r(from_seat) + dist[S0:G0, V0:S0]).permute(0, 3, 1, 2)
+        return fit_attention_bias(b + key_mask, dtype, pad)
+
+    model._attention_bias = bias
 
 
 def variant_no_bias(model):
     model.owner_relations = lambda tokens: None
-    model._attention_bias = lambda index, owner, key_mask: key_mask
+    model._attention_bias = lambda index, owner, key_mask, dtype=None, pad=0: fit_attention_bias(key_mask, dtype, pad)
 
 
 def variant_shared_bias(model):
     """バイアスを全局面で共通の [1, H, L, L] にする（固定の R と D から）。所有の関係は入らない。"""
     model.owner_relations = lambda tokens: None
 
-    def bias(index, owner, key_mask):
+    def bias(index, owner, key_mask, dtype=None, pad=0):
         rel = model.rel_bias[index](model.static_relations).permute(2, 0, 1).unsqueeze(0)
         dist = model.dist_bias[index](model.distance).permute(2, 0, 1).unsqueeze(0)
-        return rel + dist + key_mask
+        return fit_attention_bias(rel + dist + key_mask, dtype, pad)
 
     model._attention_bias = bias
 
@@ -230,12 +247,16 @@ def main():
         if device.type == "cuda":
             activities.append(torch.profiler.ProfilerActivity.CUDA)
             sort_key = "self_cuda_time_total"
-        with torch.profiler.profile(activities=activities) as prof:
+        with torch.profiler.profile(activities=activities, record_shapes=True) as prof:
             for _ in range(3):
                 step()
             sync(device)
         out(f"\n== 2. 時間のかかった演算の上位（GT-base、{p}、学習の1回×3、{sort_key}）")
         for line in prof.key_averages().table(sort_by=sort_key, row_limit=25).splitlines():
+            out("  " + line)
+        out(f"\n== 2b. 上と同じ計測を、入力の形ごとに分けたもの（{p}、上位15）")
+        for line in prof.key_averages(group_by_input_shape=True).table(
+                sort_by=sort_key, row_limit=15, max_name_column_width=40, max_shapes_column_width=80).splitlines():
             out("  " + line)
 
     # 3-0. 今の作りが以前の作りと同じ結果になるか（バイアスを乱数にして比べる。初期値0のままだと差が出ないため）
@@ -255,7 +276,8 @@ def main():
     # 3. 作りを変えたときの見込み
     variants = [
         ("今の作り（GT-base）", {}, None, None),
-        ("以前の作り（R 全体を表から引く）", {}, variant_old, None),
+        ("12/03 より前（作ってから並べ直す）", {}, variant_fit_after, None),
+        ("11/30 より前（R 全体を表から引く）", {}, variant_old, None),
         ("バイアスなし（上限の目安）", {}, variant_no_bias, None),
         ("バイアスを全局面で1つにする", {}, variant_shared_bias, None),
         ("層 2", {"gt_n_layers": 2}, None, None),
