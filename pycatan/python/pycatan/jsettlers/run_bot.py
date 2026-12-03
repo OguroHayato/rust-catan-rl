@@ -1,6 +1,6 @@
 import argparse
 from pycatan import PyObservationFormat, SingleEnvironment
-from .agents import WithTradeAgent, NoTradeAgent
+from .agents import WithTradeAgent, NoTradeAgent, GTNoTradeAgent
 from .jsettlers_bot import JSettlersBot
 
 def run_bot():
@@ -12,6 +12,8 @@ def run_bot():
     parser.add_argument('--enable_trade', action='store_true', help='Enable trade actions in the agent')
     parser.add_argument('--main_model', default='None', help='Path to the main model (if using a custom one, .onnx format)')
     parser.add_argument('--trade_model', default='None', help='Path to the trade model (if using a custom one, .onnx format)')
+    parser.add_argument('--model_type', default='xdim', choices=['xdim', 'gt'],
+                        help='xdim: Xdim/HTA の ONNX（入力 board・flat）、gt: GT の ONNX（入力 tokens、交易なし）')
     
     parser.add_argument('--create', action='store_true', help='Create a new game instead of joining')
     parser.add_argument('--reset', action='store_true', help='Reset the game')
@@ -38,7 +40,11 @@ def run_bot():
     config["trade_pruning_k"] = 50
 
     # ボット作成
-    if args.enable_trade:
+    if args.model_type == "gt":
+        if args.enable_trade:
+            parser.error("--model_type gt は交易の頭を持たないので、--enable_trade とは一緒に使えない")
+        agent = GTNoTradeAgent(config, device)
+    elif args.enable_trade:
         agent = WithTradeAgent(config, device)
     else:
         agent = NoTradeAgent(config, device)

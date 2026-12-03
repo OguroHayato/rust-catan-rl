@@ -6,6 +6,8 @@ from importlib import resources
 
 # バッチサイズ1での動作を想定
 class BaseAgent:
+    graph = False  # True なら JSettlers の局面を GT 用のトークンの行列で受け取る（jsettlers_bot.make_decision）
+
     def __init__(self, config, device):
         self.config = config
         self.device = device
@@ -58,6 +60,37 @@ class NoTradeAgent(BaseAgent): # 提案しないし, 受諾もしない
         action = np.argmax(masked_logits, axis=1)
 
         return action.item()
+
+class GTNoTradeAgent: # GT（Graph Transformer）のモデル。交易の頭を持たないので、提案しないし受諾もしない
+    """GT の ONNX（pycatan.train.gt_model.export_onnx、入力 tokens）で手を選ぶ。
+
+    手の選び方は NoTradeAgent と同じ：合法手のうち確率が一番高い手。交易の提案と承諾は選ばない
+    （SmartBot から提案されたら必ず断る）。銀行・港との交易は通常の手なので使う。
+    """
+    graph = True
+
+    def __init__(self, config, device):
+        import onnxruntime as ort
+        if config["main_model"] == "None":
+            raise ValueError("GT には --main_model で GT の ONNX を指定する（公開モデルは Xdim）")
+        self.config = config
+        self.session = ort.InferenceSession(config["main_model"], providers=["CPUExecutionProvider"])
+        names = [i.name for i in self.session.get_inputs()]
+        if names != ["tokens"]:
+            raise ValueError(f"{config['main_model']} は GT の ONNX ではない（入力 {names}）")
+        self.TRADE_ACCEPT_ID = self.config["action_dim"] - 3
+        self.TRADE_PROPOSE_ID = self.config["action_dim"] - 1
+        self.wait_time = config.get("wait_time", 0.0)
+
+    def act(self, tokens, flat, normal_mask, trade_mask=None):
+        if self.wait_time > 0:
+            time.sleep(self.wait_time)
+        logits = self.session.run(None, {"tokens": tokens[np.newaxis].astype(np.float32)})[0]
+        masked_logits = np.where(normal_mask[np.newaxis], logits, -np.inf)
+        masked_logits[:, self.TRADE_PROPOSE_ID] = -np.inf
+        masked_logits[:, self.TRADE_ACCEPT_ID] = -np.inf
+        return np.argmax(masked_logits, axis=1).item()
+
 
 class WithTradeAgent(BaseAgent): # 一手読みで取引を行うエージェント
 

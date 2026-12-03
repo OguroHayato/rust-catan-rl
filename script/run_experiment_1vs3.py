@@ -18,6 +18,7 @@ def main():
     parser.add_argument('--id', required=True, help='Experiment ID (used for output filename)')
     parser.add_argument('--games', type=int, default=100, help='Number of games to play')
     parser.add_argument('--trade', action='store_true', help='Enable trade actions in the agents')
+    parser.add_argument('--model_type', default='xdim', choices=['xdim', 'gt'], help='MyBot_1 のモデルの種類（gt は GT の ONNX、交易なし）')
     parser.add_argument('--is_fast', action='store_true', help='Use fast Java bots instead of smart ones')
     parser.add_argument('--result_dir', default='results', help='Directory to save result logs')
     parser.add_argument('--port', type=int, default=8880, help='Port number of JSettlers server')
@@ -75,6 +76,7 @@ def main():
         
     if args.trade:
         cmd_mybot.append("--enable_trade")
+    cmd_mybot.extend(["--model_type", args.model_type])
         
     # stdin=PIPE, stdout=PIPE で起動
     mybot_proc = subprocess.Popen(
@@ -199,6 +201,10 @@ def main():
                     "winner_seat": -1,
                     "scores": {},
                     "model": main_model_path,  # 本家では未定義の model_path_1 を参照していた
+                    "model_type": args.model_type,
+                    # 自分のボットが手を決められず、ターン終了で代わりにした回数（jsettlers_bot.make_decision）。
+                    # 0 でなければ観測の変換やモデルに問題がある（負けても普通の対局に見えるので数える）
+                    "decision_errors": 0,
                     "trade_logs": [],
                     "bank_trades": [0, 0, 0] # [1:4, 1:3, 1:2]
                 }
@@ -221,6 +227,10 @@ def main():
                     # ログ出力制御（必要なら）
                     if "[Time]" in line:
                         print(line.strip())
+                    if "Error in decision making" in line:
+                        match_result["decision_errors"] += 1
+                        if match_result["decision_errors"] <= 3:
+                            print(f"  ⚠️ MyBot: {line.strip()}")
                     
                     if "[TRADE_LOG]" in line:
                         try:

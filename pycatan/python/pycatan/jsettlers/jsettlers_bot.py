@@ -640,7 +640,8 @@ class JSettlersBot:
         """エージェントで決定を行い、アクションを実行"""
         try:
             # ゲーム状態をObservationに変換
-            board, flat, legal_mask, trade_mask = self.game_state.to_observation()
+            # GT のエージェントには、盤面の代わりにトークンの行列 (150, 33) を渡す
+            board, flat, legal_mask, trade_mask = self.game_state.to_observation(graph=getattr(self.agent, "graph", False))
             
             # エージェントでアクションを予測
             action = self.agent.act(board, flat, legal_mask, trade_mask)

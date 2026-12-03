@@ -879,7 +879,10 @@ impl PyTricellState {
         self.trade_count += 1;
     }
         
-    pub fn to_observation(&self, py: Python) -> PyResult<PyObject> {
+    /// (board, flat, normal_legal_mask, trade_legal_mask)。graph=true なら board の位置に GT 用のトークンの行列
+    /// (150, 33) を返す（graph_observation.rs。学習の環境の obs_format="graph" と同じもの）
+    #[pyo3(signature = (graph=false))]
+    pub fn to_observation(&self, py: Python, graph: bool) -> PyResult<PyObject> {
         let mut normal_legal_actions = Array1::from_elem(self.normal_action_length + 1, false); // +1 for trade actions
         let mut trade_legal_actions = Array1::from_elem(self.trade_length, false);
 
@@ -900,8 +903,14 @@ impl PyTricellState {
                 }
             }
         }
-        let observation = PyCatanObservation::new_array(PyObservationFormat::default(), self.player_id, &self.state, &self.phase, normal_legal_actions, trade_legal_actions, trade_allowed);
-        let elements: Vec<PyObject> = vec![observation.board.into_pyarray(py).into(), observation.flat.into_pyarray(py).into(), observation.normal_actions.into_pyarray(py).into(), observation.trade_actions.into_pyarray(py).into()];
+        let mut format = PyObservationFormat::default();
+        format.graph = graph;
+        let observation = PyCatanObservation::new_array(format, self.player_id, &self.state, &self.phase, normal_legal_actions, trade_legal_actions, trade_allowed);
+        let board: PyObject = match observation.tokens {
+            Some(tokens) => tokens.into_pyarray(py).into(),
+            None => observation.board.into_pyarray(py).into(),
+        };
+        let elements: Vec<PyObject> = vec![board, observation.flat.into_pyarray(py).into(), observation.normal_actions.into_pyarray(py).into(), observation.trade_actions.into_pyarray(py).into()];
         Ok(elements.into_pyobject(py).unwrap().unbind().into_any())
     }
 
