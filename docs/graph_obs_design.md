@@ -420,3 +420,9 @@ JSettlers … pycatan/src/jsettler_state.rs が JSettlers の状態からエン�
 - 2026-12-02 サーバーで `profile_gt.py`：上の変更だけでは fp16 でも EFFICIENT が選ばれなかった（注意の層 14.3 → 13.5 ms、強制すると「No available kernel」）。原因はバイアスのメモリの並び：`_attention_bias` は [H, L, L] を permute して作るので、結果はヘッドの軸がいちばん内側（channels-last と同じ、stride (L·L·H, 1, L·H, H)）。`F.pad` も `.to()` もこの並びを保つので、最後の軸の stride が 1 にならず、EFFICIENT の条件を満たさない（単体の check_sdpa はバイアスを素直な並びで作ったので動いた）
   - `fit_attention_bias` で fp16 にするとき、並びも素直な順（`torch.contiguous_format`）にする。fp32 は変えない（EFFICIENT は fp32 では MATH より遅い）
   - モデルの中で SDPA に渡る q・k・v・バイアスの型・stride と、EFFICIENT が動くかを調べる `python script/check_sdpa.py --model` を追加
+- 2026-12-03 サーバーで確認（5c34c87）：`check_sdpa.py --model` で、モデルの中の SDPA が「そのまま」で EFFICIENT で動く（q・k・v は contiguous でなくてもよい）
+  - `profile_gt.py`（`results/profile_gt_20261203_111947.txt`）：fp16 で注意の1層が 15.6 → 4.2 ms（3.7倍）、学習の1回が 164.1 → 100.4 ms（1.63倍）、推論 134 → 53 ms
+  - 2時間の学習（`gt_notrade_speed_v3_fp16`、fp16、actor 24）：更新 979回/時（fp32 の v2 は 490、Xdim は fp32 で 1,135）、16万回で約6.6日（v2 は12.7日、Xdim は5.9日）。learner の GPU メモリの最大 2.1 GB（v2 は 4.8 GB）。ログに nan なし
+  - 学習の1回 100 ms × 1回の更新の36ミニバッチ ≒ 3.6秒 → 約990回/時で、実測とほぼ一致。まだ learner が律速（忙しさ 0.91）
+  - fp16 の学習の1回で時間のかかった演算（3回の合計を1回あたりに直した値）：注意の逆伝播 18.5 ms、`copy_` 17.8 ms（バイアスの並びと型の変換。バイアスの組み立ても fp32 の 2.2 → 7.2 ms に増えた）、LayerNorm の逆伝播 10.8 ms、`embedding_dense_backward` 10.2 ms。次に削るならバイアスを最初から fp16・素直な並びで作ること
+  - 勝率への影響は未確認。比べるときは Xdim も fp16 にそろえ、Xdim が fp16 で論文の勝率（50.1%）に届くかを先に確かめる
