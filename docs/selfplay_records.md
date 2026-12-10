@@ -25,7 +25,7 @@ python script/record_selfplay.py --name gt_notrade --main_model exports/<実験�
 
 | ファイル | 中身 |
 |---|---|
-| `meta.json` | 条件：モデルのパスと SHA-256、交易、手の選び方、シード、git のコミット、引数、結果の数 |
+| `meta.json` | 条件：モデルのパスと SHA-256、交易、手の選び方、シード、git のコミット、引数、結果の数。自分で学習したモデルは `agent.main_model_export` に、ONNX の隣の `export_info.json`（元の実験、チェックポイント、学習の回数、書き出したときのコミット）も写す（公開モデルは null） |
 | `records_00000.msgpack.zst` … | `shard_size`（既定 1000）局ずつ。`selfplay.load_records(path)` で局の dict のリストになる |
 
 ## 1局の dict

@@ -101,6 +101,7 @@ class Agent:
         return {
             "main_model": os.path.abspath(self.policy.path),
             "main_model_sha256": file_sha256(self.policy.path),
+            "main_model_export": read_export_info(self.policy.path),
             "trade_model": os.path.abspath(self.trade_model_path) if self.trade_model_path else None,
             "trade_model_sha256": file_sha256(self.trade_model_path) if self.trade_model_path else None,
             "graph": self.graph,
@@ -169,6 +170,16 @@ def file_sha256(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def read_export_info(model_path):
+    """ONNX の隣の export_info.json（script/export_onnx.py が書く：元の実験、チェックポイント、学習の回数、
+    書き出したときの git のコミットなど）。論文の公開モデルのように無いときは None。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(model_path)), "export_info.json")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
 
 
 def _pack_array(a):

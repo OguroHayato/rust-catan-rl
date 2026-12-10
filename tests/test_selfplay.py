@@ -52,3 +52,23 @@ def test_records_match_replay(tmp_path, trade):
         assert proposes > 0  # 交易ありでは提案が出る
     else:
         assert proposes == 0
+
+
+def test_meta_records_export_info(tmp_path):
+    """meta.json に、ONNX の隣の export_info.json（どのチェックポイントから書き出したか）が入る。"""
+    import json
+    import shutil
+
+    public = selfplay.Agent(str(ROOT / "main_model.onnx")).describe()
+    assert public["main_model_export"] is None  # 公開モデルには export_info.json が無い
+
+    model_dir = tmp_path / "exports" / "exp"
+    model_dir.mkdir(parents=True)
+    shutil.copy(str(ROOT / "main_model.onnx"), model_dir / "main_model.onnx")
+    info = {"checkpoint": "/work/experiments/exp/checkpoints/latest_checkpoint.pth", "learner_steps": 160000,
+            "git_commit": "abc"}
+    (model_dir / "export_info.json").write_text(json.dumps(info))
+    agent = selfplay.Agent(str(model_dir / "main_model.onnx"))
+    selfplay.run_selfplay(agent, str(tmp_path / "out"), games=1, num_envs=1, seed=1, log=None)
+    meta = json.loads((tmp_path / "out" / "meta.json").read_text())
+    assert meta["agent"]["main_model_export"] == info
