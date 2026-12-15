@@ -92,6 +92,55 @@ class GTNoTradeAgent: # GT（Graph Transformer）のモデル。交易の頭を�
         return np.argmax(masked_logits, axis=1).item()
 
 
+class TwoStageTradeAgent:
+    """交易を PPO の手として2段で選ぶモデル（Xdim-B・GT-B）。docs/trade_two_stage.md。
+
+    ONNX の出力の1つ目が1段目（通常の手 ＋ 「提案する」、4人戦で 374）、最後が2段目（交換 × 相手、360）。
+    - Xdim-B：入力 board・flat、出力 move・value・aux（aux が2段目）
+    - GT-B：入力 tokens、出力 logits・value・trade_logits
+    学習と同じ合成（two_stage_log_probs_np）で平らな行動（373 ＋ 360）の確率にし、合法手のうち確率が一番高い手を選ぶ
+    （NoTradeAgent・GTNoTradeAgent と同じく貪欲）。平らな番号は JSettlers の局面の行動の一覧と同じ並び
+    （373 以上が交易。番号 373+j は交易の表の j 行目＝交換 j//3 を相対の席 j%3+1 に申し込む）。
+    """
+
+    def __init__(self, config, device, model_type="xdim"):
+        import onnxruntime as ort
+        if config["main_model"] == "None":
+            raise ValueError("2段の交易のエージェントには --main_model で Xdim-B か GT-B の ONNX を指定する")
+        self.config = config
+        self.graph = model_type == "gt"
+        self.session = ort.InferenceSession(config["main_model"], providers=["CPUExecutionProvider"])
+        names = [i.name for i in self.session.get_inputs()]
+        expected = ["tokens"] if self.graph else ["board", "flat"]
+        if names != expected:
+            raise ValueError(f"{config['main_model']} の入力 {names} が --model_type {model_type} と合わない（{expected}）")
+        outputs = self.session.get_outputs()
+        if len(outputs) < 3:
+            raise ValueError(f"{config['main_model']} に2段目の交易の出力がない（交易なしのモデル？）")
+        self.num_main = outputs[0].shape[-1]  # 374
+        self.num_trade = outputs[-1].shape[-1]  # 360
+        self.wait_time = config.get("wait_time", 0.0)
+
+    def flat_log_probs(self, board, flat, normal_mask, trade_mask):
+        """[1, 733] の対数確率（合法でない手は −1e9）"""
+        from pycatan.train.two_stage import two_stage_log_probs_np
+        if self.graph:
+            out = self.session.run(None, {"tokens": board[np.newaxis].astype(np.float32)})
+        else:
+            b = np.transpose(board[np.newaxis], (0, 3, 2, 1)).astype(np.float32)  # (w, h, c) -> (c, h, w)
+            out = self.session.run(None, {"board": b, "flat": flat[np.newaxis].astype(np.float32)})
+        main, trade = out[0], out[-1]
+        assert main.shape[-1] == normal_mask.shape[0] and trade.shape[-1] == trade_mask.shape[0], (
+            main.shape, trade.shape, normal_mask.shape, trade_mask.shape)
+        flat_mask = np.concatenate([normal_mask[:-1], trade_mask]).astype(bool)[np.newaxis]
+        return two_stage_log_probs_np(main, trade, flat_mask)
+
+    def act(self, board, flat, normal_mask, trade_mask=None):
+        if self.wait_time > 0:
+            time.sleep(self.wait_time)
+        return int(np.argmax(self.flat_log_probs(board, flat, normal_mask, trade_mask), axis=1)[0])
+
+
 class WithTradeAgent(BaseAgent): # 一手読みで取引を行うエージェント
 
     def act(self, board, flat, normal_mask, trade_mask):

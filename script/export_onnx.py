@@ -5,7 +5,10 @@
 
 出力（既定は exports/<実験名>/）：
 - Xdim：main_model.onnx（入力 board・flat、出力 move・value・aux）と trade_model.onnx。論文の公開モデルと同じ形
-- GT：main_model.onnx（入力 tokens、出力 logits と win_probs か value。pycatan.train.gt_model.export_onnx）
+- Xdim-B（--simple_ppo --trade_head two_stage）：main_model.onnx だけ（aux が2段目の交易のロジット 360。
+  交易のモデルは学習していないので書き出さない。docs/trade_two_stage.md）
+- GT：main_model.onnx（入力 tokens、出力 logits と win_probs か value。pycatan.train.gt_model.export_onnx）。
+  GT-B（交易あり）は3つ目の出力 trade_logits も出す
 - export_info.json：元の実験、チェックポイント、学習の回数、git のコミット
 
 モデルの設定は実験の args.json から読む（--model_type、--gt_size、--gt_value など）。書き出したあと、
@@ -35,31 +38,43 @@ def load_config(exp_dir):
 
 
 def build_models(config):
-    """(方策のモデル, 交易のモデルか None)。学習のときと同じクラスを、args.json の設定で作る。"""
+    """(方策のモデル, 交易のモデルか None)。学習のときと同じクラスを、args.json の設定で作る。
+    --simple_ppo の学習では交易のモデル（TradeExpectorNet）を学習しないので None。"""
     if config["model_type"] == "gt":
         from pycatan.train.gt_model import CatanGTPolicy
         return CatanGTPolicy(config), None
-    from pycatan.train import (CatanXDimModel, CatanXDimModel_OmitRPV, CatanXDimModel_SimplePPO, TradeExpectorNet,
-                               get_board_logits_mask)
+    from pycatan.train import (CatanXDimModel, CatanXDimModel_OmitRPV, CatanXDimModel_SimplePPO,
+                               CatanXDimModel_TwoStage, TradeExpectorNet, get_board_logits_mask)
     config["board_logits_mask"] = get_board_logits_mask(config["num_players"])
     config["trade_info_dim"] = 5 + (config["num_players"] - 1)  # train.py が実行時に足す値と同じ
     cls = {"CatanXDimModel_SimplePPO": CatanXDimModel_SimplePPO,
+           "CatanXDimModel_TwoStage": CatanXDimModel_TwoStage,
            "CatanXDimModel_OmitRPV": CatanXDimModel_OmitRPV}.get(config.get("policy_model_class"), CatanXDimModel)
-    return cls(config), TradeExpectorNet(config)
+    return cls(config), (None if config.get("simple_ppo") else TradeExpectorNet(config))
+
+
+def trades_in_play(config):
+    """プレイヤー間の交易ありで学習したか"""
+    return not config.get("trade_deactivated", False)
 
 
 def sample_positions(config, n=64, seed=0):
     """実際の対局の途中の局面を n 個（ランダムな合法手で進める）。エンジンの行動の一覧の準備も兼ねる
-    （Xdim の get_board_logits_mask は、先に環境を作っておかないと使えない）。"""
+    （Xdim の get_board_logits_mask は、先に環境を作っておかないと使えない）。
+    交易ありで学習したモデルでは、交易ありの対局で交易の手も選び、申し込まれた局面も含める。"""
     import pycatan
 
-    env = pycatan.MultiVecEnvState(16, players=config["num_players"], seed=seed,
+    trades = trades_in_play(config)
+    env = pycatan.MultiVecEnvState(16, players=config["num_players"], seed=seed, trade_activated=trades,
                                    obs_format="graph" if config["model_type"] == "gt" else "xdim")
     rng = np.random.default_rng(seed)
     boards, flats = [], []
     while sum(len(b) for b in boards) < n:
         for _ in range(7):
-            actions = np.array([rng.choice(np.flatnonzero(m)) for m in env.current_normal_legal_masks], dtype=np.uint16)
+            masks = env.current_normal_legal_masks
+            if trades:  # 平らな行動（通常の手 ＋ 交易）。番号は --simple_ppo と同じ
+                masks = np.concatenate([masks[:, :-1], env.current_trade_legal_masks], axis=1)
+            actions = np.array([rng.choice(np.flatnonzero(m)) for m in masks], dtype=np.uint16)
             env.step(actions)
             for i in range(16):
                 if env.dones[i]:
@@ -74,20 +89,24 @@ def sample_positions(config, n=64, seed=0):
 
 
 def check_onnx(path, model, config, boards, flats):
-    """実際の局面で、PyTorch と onnxruntime の方策のロジットと価値が一致するか。最大の差を返す。"""
+    """実際の局面で、PyTorch と onnxruntime の出力が一致するか。最大の差を返す。
+    方策のロジットと価値に加えて、2段の交易（Xdim-B・GT-B）では2段目の交易のロジットも比べる。"""
     import onnxruntime as ort
 
+    two_stage = config.get("trade_head", "flat") == "two_stage"
     sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     with torch.no_grad():
         if config["model_type"] == "gt":
             tokens = torch.from_numpy(boards.astype(np.float32))
-            ref = model.gt(tokens)[:2]
+            ref = [r for r in model.gt(tokens) if r is not None]
             out = sess.run(None, {"tokens": tokens.numpy()})
         else:
             board = torch.from_numpy(np.transpose(boards, (0, 3, 2, 1)).astype(np.float32))
             flat = torch.from_numpy(flats.astype(np.float32))
-            ref = model(board, flat)[:2]
+            ref = list(model(board, flat)[:3 if two_stage else 2])
             out = sess.run(None, {"board": board.numpy(), "flat": flat.numpy()})
+    if two_stage:
+        assert len(out) >= 3 and len(ref) == 3, "2段の交易のモデルなのに、交易のロジットが書き出されていない"
     return max(float(np.abs(np.asarray(o).reshape(r.shape) - r.numpy()).max()) for o, r in zip(out, ref))
 
 
@@ -116,9 +135,10 @@ def main():
     else:
         from pycatan.train import export_onnx, export_onnx_trade
         export_onnx(model, config, "cpu", main_path, remove_aux_head=False)
-        trade_model.load_state_dict(checkpoint["trade_model_state"])
-        trade_model.eval()
-        export_onnx_trade(trade_model, config, "cpu", os.path.join(out_dir, "trade_model.onnx"))
+        if trade_model is not None:
+            trade_model.load_state_dict(checkpoint["trade_model_state"])
+            trade_model.eval()
+            export_onnx_trade(trade_model, config, "cpu", os.path.join(out_dir, "trade_model.onnx"))
 
     diff = check_onnx(main_path, model, config, boards, flats)
     try:
@@ -128,7 +148,8 @@ def main():
     info = {
         "exp_dir": exp_dir, "checkpoint": ckpt_path, "learner_steps": checkpoint.get("steps"),
         "model_type": config["model_type"], "gt_value": config.get("gt_value"), "precision": config.get("precision"),
-        "trade_deactivated": config.get("trade_deactivated"), "onnx_max_abs_diff": diff, "git_commit": commit,
+        "trade_deactivated": config.get("trade_deactivated"), "simple_ppo": config.get("simple_ppo"),
+        "trade_head": config.get("trade_head", "flat"), "onnx_max_abs_diff": diff, "git_commit": commit,
     }
     with open(os.path.join(out_dir, "export_info.json"), "w") as f:
         json.dump(info, f, ensure_ascii=False, indent=2)
