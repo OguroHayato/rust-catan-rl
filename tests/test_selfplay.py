@@ -72,3 +72,18 @@ def test_meta_records_export_info(tmp_path):
     selfplay.run_selfplay(agent, str(tmp_path / "out"), games=1, num_envs=1, seed=1, log=None)
     meta = json.loads((tmp_path / "out" / "meta.json").read_text())
     assert meta["agent"]["main_model_export"] == info
+
+
+def test_records_first_started_games(tmp_path):
+    """記録するのは始めた順で最初の games 局。games が環境の数より少なければ、最初の環境の局だけ。"""
+    agent = selfplay.Agent(str(ROOT / "main_model.onnx"))
+    summary = selfplay.run_selfplay(agent, str(tmp_path / "a"), games=2, num_envs=4, seed=3, log=None)
+    games = [g for f in sorted(glob.glob(str(tmp_path / "a" / "records_*.msgpack.zst"))) for g in selfplay.load_records(f)]
+    assert summary["games"] == len(games) == 2
+    assert sorted(g["env"] for g in games) == [0, 1]
+
+    # 環境より多いとき：ちょうど games 局。各環境で記録した局は、その環境で最初から続けて打った局
+    summary = selfplay.run_selfplay(agent, str(tmp_path / "b"), games=7, num_envs=3, seed=3, log=None)
+    games = [g for f in sorted(glob.glob(str(tmp_path / "b" / "records_*.msgpack.zst"))) for g in selfplay.load_records(f)]
+    assert summary["games"] == len(games) == 7
+    assert set(g["env"] for g in games) == {0, 1, 2}

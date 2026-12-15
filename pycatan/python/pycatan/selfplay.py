@@ -229,6 +229,10 @@ def run_selfplay(agent, out_dir, games, num_envs=32, num_players=4, trade=False,
     """同じモデルで全席を打たせる自己対戦を games 局回し、out_dir に shard_size 局ずつ保存する。
 
     打ち切り（max_steps 手。学習中の評価と同じ 3000）になった局も、winner=-1 として残す。
+
+    記録するのは「始めた順で最初の games 局」。games 局を始めたら新しい局は記録の対象にせず、
+    始めた局がすべて終わるまで回す。「終わった順で最初の games 局」で止めると、その時点で途中の局
+    （長い局が多い）が抜けて、短い局に偏るため（2026-12-15 に修正）。
     """
     os.makedirs(out_dir, exist_ok=True)
     obs_format = "graph" if agent.graph else "xdim"
@@ -239,6 +243,7 @@ def run_selfplay(agent, out_dir, games, num_envs=32, num_players=4, trade=False,
         "record_version": RECORD_VERSION, "agent": agent.describe(), "num_players": num_players,
         "trade_activated": trade, "seed": seed, "num_envs": num_envs, "max_steps": max_steps,
         "games_requested": games, "step_columns": list(STEP_COLUMNS),
+        "selection": "first_started",  # 始めた順で最初の games 局（短い局に偏らない）
     })
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -246,6 +251,10 @@ def run_selfplay(agent, out_dir, games, num_envs=32, num_players=4, trade=False,
     columns = ["player"] + [k for k in STEP_COLUMNS if k != "seat"]
     buffers = [{k: [] for k in columns} for _ in range(num_envs)]
     shard, shard_index, finished = [], 0, 0
+    # recording[i]：環境 i で今打っている局を記録するか。始めた局の数が games に達したら、
+    # それ以降に始まる局は記録しない（その環境は他の環境が終わるまで空回りする）
+    recording = [i < games for i in range(num_envs)]
+    started = sum(recording)
     counts = {"games": 0, "truncated": 0, "steps": 0}
     next_log = max(1, games // 20)
     start = time.time()
@@ -281,15 +290,23 @@ def run_selfplay(agent, out_dir, games, num_envs=32, num_players=4, trade=False,
         counts["games"] += 1
         counts["truncated"] += int(truncated)
         counts["steps"] += len(buf["action"])
-        buffers[i] = {k: [] for k in columns}
         if len(shard) >= shard_size:
             flush()
 
+    def next_game(i):
+        """環境 i の局が終わったあと、次に始まる局を記録するか決める。"""
+        nonlocal started
+        buffers[i] = {k: [] for k in columns}
+        recording[i] = started < games
+        started += int(recording[i])
+
     try:
-        while finished < games:
+        while any(recording):
             actions, info = agent.act(envs.current_boards, envs.current_flats,
                                       envs.current_normal_legal_masks, envs.current_trade_legal_masks)
             for i in range(num_envs):
+                if not recording[i]:
+                    continue
                 buf = buffers[i]
                 buf["player"].append(envs.player_ids[i])
                 buf["action"].append(actions[i])
@@ -299,17 +316,19 @@ def run_selfplay(agent, out_dir, games, num_envs=32, num_players=4, trade=False,
                 buf["top_probs"].append(info["top_probs"][i])
             envs.step(actions.astype(np.uint16))
             for i in range(num_envs):
-                if finished >= games:
-                    break
                 if envs.dones[i]:
                     history, _ = envs.get_history(i)
                     vps, winner = envs.result(i)
-                    finish(i, history, vps, winner, truncated=False)
+                    if recording[i]:
+                        finish(i, history, vps, winner, truncated=False)
+                    next_game(i)
                     envs.start(i)
                 elif envs.current_step_counts[i] >= max_steps:
                     envs.reset(i)
                     history, _ = envs.get_history(i)
-                    finish(i, history, [0] * num_players, -1, truncated=True)
+                    if recording[i]:
+                        finish(i, history, [0] * num_players, -1, truncated=True)
+                    next_game(i)
             if log and counts["games"] >= next_log:
                 next_log += max(1, games // 20)
                 el = time.time() - start
