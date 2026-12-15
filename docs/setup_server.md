@@ -236,6 +236,17 @@ make run CMD="CUDA_VISIBLE_DEVICES=1,2 timeout 2h python script/train.py --trade
 make run CMD="CUDA_VISIBLE_DEVICES=2 bash script/wait_for_train.sh python script/profile_gt.py --device cuda"
 ```
 
+## 6.5 サーバーが落ちたときの再開
+
+- 学習は 10回ごとに `latest_checkpoint.pth`、500回ごとに `checkpoint_XXXXXXXX.pth` を保存する（モデル、オプティマイザ、アーカイブ、評価器の状態）。落ちても失うのは最後の保存からの10回以下
+- サーバーが戻ったら `make up` のあと、`--resume_dir` で続きから回す。設定は実験フォルダの `args.json` から読み直す
+
+```bash
+make run CMD="CUDA_VISIBLE_DEVICES=2,3 python script/train.py --resume_dir experiments/<実験名>"
+```
+
+- `--resume_dir` を付けずに最初と同じコマンド（同じ `--experiment_name`）を回すと、0回からの学習で `args.json` とチェックポイントが上書きされてしまう。2026-12-16 から、チェックポイントのある実験の名前では始めずにエラーで止まる
+
 ## 7. 片付け
 
 - `make down` でコンテナを消す。リポジトリの中のファイル（`.venv`、`experiments`、`results`、`logs`、`.cache`）はホストに残る

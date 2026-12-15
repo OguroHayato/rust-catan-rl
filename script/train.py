@@ -100,6 +100,14 @@ def value_target_clipped(config):
     return config.get("model_type", "xdim") == "gt" and config.get("gt_value", "winprob") == "winprob"
 
 
+def existing_checkpoints(exp_dir):
+    """実験のフォルダにすでにあるチェックポイント（checkpoints/*.pth）の名前。なければ空のリスト"""
+    ckpt_dir = os.path.join(exp_dir, "checkpoints")
+    if not os.path.isdir(ckpt_dir):
+        return []
+    return sorted(f for f in os.listdir(ckpt_dir) if f.endswith(".pth"))
+
+
 def resolve_policy_model(name):
     return {
         "CatanXDimModel": CatanXDimModel,
@@ -1679,6 +1687,13 @@ if __name__ == "__main__":
         else:
             exp_id = f"exp_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
         EXP_DIR = os.path.join(os.path.abspath(args.experiment_root), exp_id)
+        # 同じ名前の実験がすでに学習済みなら始めない。--resume_dir を付け忘れて同じコマンドを回すと、
+        # 0回から学習し直して args.json とチェックポイントを上書きしてしまうため（2026-12-16）
+        found = existing_checkpoints(EXP_DIR)
+        if found:
+            parser.error(f"{EXP_DIR} にはすでにチェックポイントがある（{', '.join(found[-3:])} など {len(found)} 個）。"
+                         f"続きから回すなら --resume_dir {os.path.relpath(EXP_DIR)}、"
+                         f"新しく始めるなら別の --experiment_name にする")
         os.makedirs(EXP_DIR, exist_ok=True)
         print(f"Starting new experiment: {EXP_DIR}")
         args.exp_dir = EXP_DIR

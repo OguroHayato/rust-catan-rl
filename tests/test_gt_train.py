@@ -110,3 +110,30 @@ def test_value_target_clipped_only_for_winprob(train):
     cfg = {"model_type": "gt", "num_players": 4, "vp_reward": 0.02, "draw_reward": -1 / 3}
     r = train.episode_reward(cfg, winner=0, vp_diff=np.array([3.0, -1.0, -1.0, -1.0]))
     assert r[0] > 1 and r[1] < 0
+
+
+def test_existing_checkpoints(train, tmp_path):
+    assert train.existing_checkpoints(str(tmp_path / "none")) == []
+    (tmp_path / "exp" / "checkpoints").mkdir(parents=True)
+    assert train.existing_checkpoints(str(tmp_path / "exp")) == []
+    (tmp_path / "exp" / "checkpoints" / "latest_checkpoint.pth").write_bytes(b"x")
+    (tmp_path / "exp" / "checkpoints" / "notes.txt").write_text("x")
+    assert train.existing_checkpoints(str(tmp_path / "exp")) == ["latest_checkpoint.pth"]
+
+
+def test_new_run_refuses_existing_checkpoints(tmp_path):
+    """--resume_dir なしで、学習済みの実験と同じ名前で始めようとすると、何も書き換えずに止まる"""
+    import subprocess
+    import sys
+
+    exp = tmp_path / "done_run"
+    (exp / "checkpoints").mkdir(parents=True)
+    (exp / "checkpoints" / "latest_checkpoint.pth").write_bytes(b"keep")
+    (exp / "args.json").write_text("{}")
+    r = subprocess.run([sys.executable, TRAIN_PY, "--smoke", "--trade_deactivated",
+                        "--experiment_root", str(tmp_path), "--experiment_name", "done_run"],
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 2, r.stderr[-2000:]
+    assert "--resume_dir" in r.stderr and "latest_checkpoint.pth" in r.stderr
+    assert (exp / "args.json").read_text() == "{}"
+    assert (exp / "checkpoints" / "latest_checkpoint.pth").read_bytes() == b"keep"
