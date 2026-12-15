@@ -288,6 +288,31 @@ class CatanXDimModel_SimplePPO(nn.Module):
         return policy_logits, value, None # PPO用なのでtrade_logitsは返さない
 
 
+class CatanXDimModel_TwoStage(CatanXDimModel):
+    """Xdim-B：交易を PPO の手として2段で選ぶ Xdim（--simple_ppo --trade_head two_stage）。
+
+    HTA の CatanXDimModel と同じ作りで、違いは交易の頭だけ：
+      - 1段目 policy_logits：通常の手 ＋ 「交易を提案する」1枠（4人戦で 374。HTA と同じ）
+      - 2段目 trade_logits：交換の組み合わせ × 相手（4人戦で 360）。HTA の頭（クエリと交換の表の
+        cos 類似度 × 温度）を、相手を区別しない 120 行（資源の増減 5 列）から、get_trade_table の
+        全行・全列（資源の増減 5、相手の one-hot、相手の資源の増減）に広げたもの
+    2段の合成は pycatan/train/two_stage.py（GT-B と共通）。
+    config["action_dim"] は平らな行動の数（4人戦で 733）、config["num_trade_actions"] は交易の数（360）。
+    """
+    def __init__(self, config):
+        main_config = dict(config)
+        main_config["action_dim"] = config["action_dim"] - config["num_trade_actions"] + 1  # 通常の手 ＋ 提案
+        super().__init__(main_config)
+        full_table = torch.tensor(get_trade_table(player_count=config["num_players"]), dtype=torch.float32)
+        assert full_table.shape[0] == config["num_trade_actions"], (full_table.shape, config["num_trade_actions"])
+        self.recipe_embeddings = F.normalize(full_table, dim=1)  # 親で登録したバッファを置き換える
+        self.trade_query_head = nn.Sequential(
+            nn.Linear(self.scalar_hidden_dim, self.scalar_hidden_dim),
+            nn.ReLU(),
+            nn.Linear(self.scalar_hidden_dim, full_table.shape[1]),
+        )
+
+
 class CatanXDimModel_OmitRPV(nn.Module): # 資源選好ベクトルなし
     def __init__(self, config):
         super().__init__()

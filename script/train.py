@@ -31,7 +31,8 @@ from typing import Tuple, List, Dict
 
 import pycatan  # main で pycatan.PyObservationFormat などを使う（本家では抜けていた）
 from pycatan import MultiVecEnvState
-from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_SimplePPO, CatanXDimModel_OmitRPV, get_board_logits_mask, TradeDecisionHandler
+from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_SimplePPO, CatanXDimModel_TwoStage, CatanXDimModel_OmitRPV, get_board_logits_mask, TradeDecisionHandler
+from pycatan.train.two_stage import flat_policy_logits
 from pycatan.train.gt_model import CatanGTPolicy
 from pycatan.utils import load_args, save_args 
 from pycatan.train.precision import Precision, PRECISIONS
@@ -103,6 +104,7 @@ def resolve_policy_model(name):
     return {
         "CatanXDimModel": CatanXDimModel,
         "CatanXDimModel_SimplePPO": CatanXDimModel_SimplePPO,
+        "CatanXDimModel_TwoStage": CatanXDimModel_TwoStage,
         "CatanXDimModel_OmitRPV": CatanXDimModel_OmitRPV,
         "CatanGTPolicy": CatanGTPolicy,
     }.get(name, CatanXDimModel)  # どれにも当てはまらない場合は従来どおり Xdim
@@ -303,7 +305,7 @@ class InferenceServer:
                 with self.prec.autocast():
                     policy_logits, v_curr, trade_logits = model(board_gpu, flat_gpu)
 
-                policy_logits = policy_logits.float()
+                policy_logits = flat_policy_logits(self.config, policy_logits.float(), trade_logits, normal_mask_gpu)
                 masked_logits = policy_logits.masked_fill(~normal_mask_gpu.bool(), -float('inf'))
                 log_probs = F.log_softmax(masked_logits, dim=-1)
                 actions = torch.multinomial(log_probs.exp(), num_samples=1).reshape(-1)
@@ -797,7 +799,7 @@ class Evaluator:
                 # Flat Actionなので戻り値は logits, value の2つ想定 + trade_logits を追加
                 logits, v_curr, trade_logits = policy_model(board_gpu, flat_gpu)
         
-        logits = logits.float()
+        logits = flat_policy_logits(self.config, logits.float(), trade_logits, normal_mask_gpu)
 
         # マスク処理
         masked_logits = logits.masked_fill(~normal_mask_gpu.bool(), min_val)
@@ -1257,6 +1259,7 @@ class Learner:
             with torch.no_grad():
                 # Current Policy (Pi_theta)
                 logits, values, trade_logits = self._batched_inference(self.model, all_boards, all_flats, self.config["batch_size"])
+                logits = flat_policy_logits(self.config, logits, trade_logits, all_masks)
                 values = values.reshape(-1)  # [N, 1] -> [N]
                 min_val = -1e9
                 masked_logits = logits.masked_fill(~all_masks.bool(), min_val)
@@ -1376,6 +1379,9 @@ class Learner:
                         logits, val_pred, trade_logits = self.model(b_boards, b_flats)
                         logits = logits.float()
                         val_pred = val_pred.float()
+                        # ロジットの L2 の罰は、2段を合成する前の生の出力にかける（合成後は対数確率で、罰の意味が変わる）
+                        raw_logits = logits if self.config.get("trade_head", "flat") != "two_stage" else torch.cat([logits, trade_logits.float()], dim=1)
+                        logits = flat_policy_logits(self.config, logits, trade_logits, b_masks)
 
                         # value_pred_clipped = b_v_tgt + (val_pred - b_v_tgt).clamp(-self.config["epsilon_clip"], self.config["epsilon_clip"])
                         # value_loss_1 = (val_pred - b_v_tgt).pow(2)
@@ -1407,7 +1413,7 @@ class Learner:
                         entropy_loss = -entropy
 
                         # L2 regularization on logits (optional)
-                        l2_loss = (logits ** 2).sum(dim=-1).mean()
+                        l2_loss = (raw_logits ** 2).sum(dim=-1).mean()
 
                         is_trade = (b_raw_actions >= SUPPOSE_TRADE_ID)
                         if is_trade.any() and not self.config["simple_ppo"]:
@@ -1497,6 +1503,8 @@ if __name__ == "__main__":
     parser.add_argument("--trade_deactivated", action="store_true", help="取引を無効化")
     parser.add_argument("--use_archive", action="store_true", help="InferenceServerでアーカイブを使用")
     parser.add_argument("--simple_ppo", action="store_true", help="平坦なPPOモデルを使用")
+    parser.add_argument("--trade_head", type=str, default="flat", choices=["flat", "two_stage"],
+                        help="--simple_ppo の交易の出し方。flat：733通りを1つの頭で出す（従来）。two_stage：通常の手＋「提案」の1段目と、交換×相手の2段目に分けて合成する（Xdim-B・GT-B。pycatan/train/two_stage.py）")
     parser.add_argument("--omit_rpv", action="store_true", help="RPV(資源選好ベクトル)を省略")
     # GT の経路（CLAUDE.md 段階5、docs/graph_obs_design.md）。指定しなければ従来の Xdim のまま
     parser.add_argument("--model_type", type=str, default="xdim", choices=["xdim", "gt"],
@@ -1607,10 +1615,15 @@ if __name__ == "__main__":
 
     args.policy_model_class = "CatanXDimModel"
 
+    if args.trade_head == "two_stage" and (not args.simple_ppo or args.trade_deactivated or args.omit_rpv):
+        parser.error("--trade_head two_stage は --simple_ppo と一緒に使い、--trade_deactivated・--omit_rpv とは使えない")
     if args.simple_ppo:
         args.policy_model_class = "CatanXDimModel_SimplePPO"
+        args.num_trade_actions = args.trade_action_dim  # 平らな行動の末尾にある交易の数（4人戦で 360）
         args.action_dim = (args.action_dim - 1) + args.trade_action_dim # 取引アクションを全て平坦化して末尾に追加する, 「取引を提案」のアクション分を除いている点に注意
         args.trade_action_dim = 0 # 取引モジュールは使用しない
+        if args.trade_head == "two_stage":
+            args.policy_model_class = "CatanXDimModel_TwoStage"
     
     if args.omit_rpv:
         args.policy_model_class = "CatanXDimModel_OmitRPV"
