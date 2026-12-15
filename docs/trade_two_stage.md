@@ -105,9 +105,42 @@ HTA の `CatanXDimModel` と同じ作りで、交易の頭だけを広げた。
 - `--trade_head two_stage` は `--simple_ppo` と一緒に使う。`--trade_deactivated`・`--omit_rpv` とは使えない
 - 交易は1ターン1回（`--trade_limit 1`、既定。HTA と同じ）
 
+## 評価と記録（2026-12-16）
+
+### ONNX の書き出し（`script/export_onnx.py`）
+
+- Xdim-B：`main_model.onnx`（出力 move 374・value・aux 360）。交易のモデル（TradeExpectorNet）は学習していないので書き出さない
+- GT-B：`main_model.onnx`（出力 logits 374・value・trade_logits 360）
+- PyTorch との一致を、交易ありの対局（申し込まれた局面を含む）で、2段目の出力まで確かめる
+
+### JSettlers（`TwoStageTradeAgent`）
+
+```bash
+python script/run_parallel_experiment.py --trade --two_stage --model exports/<実験名>/main_model.onnx [--model_type gt] --id ... --games 500
+```
+
+- 学習と同じ合成（`two_stage_log_probs_np`）で平らな行動の確率にし、一番高い手を選ぶ。PyTorch の合成と一致することをテストで確かめる
+- 番号 373+j の交易は、JSettlers で「交換 j//3 を、自分の (j%3+1) 人後の席」への申し込みになる。4つの席すべてで、360通りの相手と資源（Rust と JSettlers で資源の並びが違う）が正しいことをテストで確かめる
+- SmartBot から申し込まれると、GT のトークン（全体の列 5〜13）と Xdim のベクトルの両方に申し込みが入り、受ける・断るだけが合法になる
+
+試運転の結果（Mac の試運転で数ステップだけ学習したモデル、SmartBot 3体と1局ずつ、`decision_errors` はすべて 0）：
+
+| モデル | 申し込まれた | 受けた | 断った | こちらの提案 | 受けてもらえた |
+|---|---|---|---|---|---|
+| Xdim-B | 4 | 1 | 3 | 0 | — |
+| GT-B | 22 | 0 | 22 | 0 | — |
+| Xdim-B（「提案する」を大きくした確認用） | 2 | 0 | 2 | 14 | 1 |
+| GT-B（同上） | 21 | 0 | 21 | 24 | 2 |
+
+- 確認用のモデルは「提案する」のロジットに 50 を足して、交易できる場面では必ず提案するようにしたもの。提案はすべて1人あての、手札で払えるものだった
+- 学習していないモデルなので、勝敗には意味がない
+
+### 自己対戦の記録（`script/record_selfplay.py --trade --two_stage`）
+
+- 平らな行動（733通り）から選ぶ。記録の `action` は環境に渡した番号のまま（373 以上が交易）
+- 試運転のモデルで 6局ずつ（`--sample`）：Xdim-B は提案 636・受ける 112・断る 524、GT-B は提案 903・受ける 166・断る 737。提案の次の手は、必ず申し込まれた人の返事だった
+
 ## まだやっていないこと
 
-- `script/export_onnx.py` の GT-B 対応（出力が3つになる）と、JSettlers 用のエージェント（合成は `two_stage_log_probs_np`）
-- JSettlers で SmartBot から申し込まれたとき、局面が `TradeSupposed` になり、観測に申し込みが入るかの確認
-- 評価器（evaluator）を動かしての確認（試運転では止まっている）
-- 自己対戦の記録
+- 評価器（evaluator）を動かしての確認（試運転では止まっている）。サーバーの30分の試しで確かめる
+- サーバーでの学習と、HTA との比較

@@ -87,3 +87,29 @@ def test_records_first_started_games(tmp_path):
     games = [g for f in sorted(glob.glob(str(tmp_path / "b" / "records_*.msgpack.zst"))) for g in selfplay.load_records(f)]
     assert summary["games"] == len(games) == 7
     assert set(g["env"] for g in games) == {0, 1, 2}
+
+
+def test_two_stage_records_trades_and_replies(tmp_path):
+    """交易を2段で選ぶモデル（GT-B）の記録：交易の手が出て、提案の次の手は申し込まれた人の返事で、
+    記録の手は棋譜と一致する"""
+    import torch
+    from pycatan.train import gt_model
+
+    torch.manual_seed(0)
+    model = gt_model.CatanGTModel({"num_players": 4, "gt_trade": True, "gt_value": "tanh"}).eval()
+    path = str(tmp_path / "gt_b.onnx")
+    gt_model.export_onnx(model, path)
+    agent = selfplay.Agent(path, trade=True, two_stage=True, sample=True, seed=0)
+    assert agent.describe()["two_stage"] is True
+    selfplay.run_selfplay(agent, str(tmp_path / "out"), games=2, num_envs=2, trade=True, seed=4, log=None)
+    games = selfplay.load_records(sorted(glob.glob(str(tmp_path / "out" / "records_*.msgpack.zst")))[0])
+    actions = np.concatenate([g["steps"]["action"] for g in games])
+    assert (actions >= 373).sum() > 0 and np.isin(actions, [371, 372]).sum() > 0
+    for g in games:
+        a = g["steps"]["action"]
+        for t in np.flatnonzero(a[:-1] >= 373):
+            assert a[t + 1] in (371, 372)
+        for t in range(0, len(a), 97):
+            assert selfplay.replay_step(g["history"], t)[4] == a[t]
+    with pytest.raises(ValueError, match="trade=True"):
+        selfplay.Agent(path, two_stage=True)

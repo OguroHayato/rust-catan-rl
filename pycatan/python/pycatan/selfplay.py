@@ -59,9 +59,11 @@ class OnnxPolicy:
 
     def __call__(self, boards, flats):
         if self.graph:
-            logits, value = self.session.run(None, {"tokens": boards.astype(np.float32)})[:2]
-            # GT の価値は、各席の勝率 [N, n]（席0 が自分）か、Xdim と同じ形の値 [N, 1]
-            return logits, value[:, 0], None
+            out = self.session.run(None, {"tokens": boards.astype(np.float32)})
+            logits, value = out[:2]
+            # GT の価値は、各席の勝率 [N, n]（席0 が自分）か、Xdim と同じ形の値 [N, 1]。
+            # 交易あり（GT-B）なら3つ目が2段目の交易のロジット
+            return logits, value[:, 0], (out[2] if len(out) > 2 else None)
         out = self.infer_naive(np.transpose(boards, (0, 3, 2, 1)), flats)
         return out[0], out[1].reshape(-1), (out[2] if len(out) > 2 else None)
 
@@ -75,17 +77,27 @@ class Agent:
 
     - trade=False：交易の提案はせず、提案を受けても必ず断る（jsettlers/agents.py の NoTradeAgent と同じ）
     - trade=True：HTA と同じ一手読みで交易する（Xdim のモデルと交易のモデルが要る）
+    - two_stage=True（trade=True と一緒に）：交易を PPO の手として2段で選ぶモデル（Xdim-B・GT-B）。
+      学習と同じ合成（two_stage.py）で平らな行動（373 ＋ 360）の確率を作り、そこから選ぶ。交易のモデルは要らない
     - sample=False：確率が一番高い手（論文の評価と同じ）。True なら確率どおりに選ぶ
     """
 
-    def __init__(self, main_model, trade_model=None, trade=False, sample=False, num_players=4, seed=None, threads=None):
+    def __init__(self, main_model, trade_model=None, trade=False, sample=False, num_players=4, seed=None, threads=None,
+                 two_stage=False):
         self.policy = OnnxPolicy(main_model, threads=threads)
         self.trade = trade
+        self.two_stage = two_stage
         self.sample = sample
         self.rng = np.random.default_rng(seed)
         self.num_players = num_players
         self.action_dim = None  # 最初の act で、合法手のマスクの長さから決める
-        if trade:
+        if two_stage:
+            if not trade:
+                raise ValueError("two_stage=True は trade=True と一緒に使う（交易ありの卓）")
+            if len(self.policy.session.get_outputs()) < 3:
+                raise ValueError(f"{main_model} に2段目の交易の出力がない（交易なしのモデル？）")
+            trade_model = None
+        elif trade:
             if self.policy.graph:
                 raise ValueError("GT のモデルは交易の頭を持たないので、trade=True にはできない")
             if trade_model is None:
@@ -106,6 +118,7 @@ class Agent:
             "trade_model_sha256": file_sha256(self.trade_model_path) if self.trade_model_path else None,
             "graph": self.graph,
             "trade": self.trade,
+            "two_stage": self.two_stage,
             "sample": self.sample,
         }
 
@@ -122,15 +135,22 @@ class Agent:
                     "trade_pruning_k": 50,  # jsettlers/agents.py の対戦時と同じ
                 })
         logits, value, trade_logits = self.policy(boards, flats)
-        logits = logits.astype(np.float64)
-        legal = normal_masks.astype(bool).copy()
-        if not self.trade:
-            legal[:, self.propose] = False
-            legal[:, self.accept] = False
-        masked = np.where(legal, logits, -np.inf)
-        masked -= masked.max(axis=1, keepdims=True)
-        probs = np.exp(masked)
-        probs /= probs.sum(axis=1, keepdims=True)
+        if self.two_stage:
+            # 平らな行動（0〜372 通常の手、373 以上が交易）の確率。手の番号は環境に渡すものと同じ
+            from pycatan.train.two_stage import two_stage_log_probs_np
+            legal = np.concatenate([normal_masks[:, :-1], trade_masks], axis=1).astype(bool)
+            probs = np.where(legal, np.exp(two_stage_log_probs_np(logits, trade_logits, legal).astype(np.float64)), 0.0)
+            probs /= probs.sum(axis=1, keepdims=True)
+        else:
+            logits = logits.astype(np.float64)
+            legal = normal_masks.astype(bool).copy()
+            if not self.trade:
+                legal[:, self.propose] = False
+                legal[:, self.accept] = False
+            masked = np.where(legal, logits, -np.inf)
+            masked -= masked.max(axis=1, keepdims=True)
+            probs = np.exp(masked)
+            probs /= probs.sum(axis=1, keepdims=True)
 
         if self.sample:
             cum = probs.cumsum(axis=1)
@@ -138,8 +158,8 @@ class Agent:
             actions = (cum < u).sum(axis=1)
         else:
             actions = probs.argmax(axis=1)
-        chosen = actions.copy()  # 方策が選んだ手（交易なら「提案する」）
-        if self.trade:
+        chosen = actions.copy()  # 方策が選んだ手（一手読みの交易なら「提案する」）
+        if self.trade and not self.two_stage:
             board_t = np.transpose(boards, (0, 3, 2, 1))
             actions, _ = self.handler.execute_lookahead(
                 policy_model=self.policy, trade_model=self.trade_model,

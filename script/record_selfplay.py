@@ -36,7 +36,7 @@ def worker(args, index, out_dir, games, seed):
 
     threads = max(1, (os.cpu_count() or 1) // args.workers) if args.workers > 1 else None
     agent = selfplay.Agent(args.main_model, args.trade_model, trade=args.trade, sample=args.sample,
-                           num_players=args.num_players, seed=seed, threads=threads)
+                           num_players=args.num_players, seed=seed, threads=threads, two_stage=args.two_stage)
     meta = {"name": args.name, "worker": index, "argv": sys.argv, "git": git_info()}
     log = print if index == 0 else None
     return selfplay.run_selfplay(agent, out_dir, games=games, num_envs=args.num_envs, num_players=args.num_players,
@@ -51,6 +51,8 @@ def main():
     ap.add_argument("--main_model", default=str(root / "main_model.onnx"), help="方策のモデル（ONNX）。既定は論文の公開モデル")
     ap.add_argument("--trade_model", default=str(root / "trade_model.onnx"), help="交易のモデル（--trade のときだけ使う）")
     ap.add_argument("--trade", action="store_true", help="交易ありの卓にし、HTA と同じ一手読みで交易する")
+    ap.add_argument("--two_stage", action="store_true",
+                    help="交易を PPO の手として2段で選ぶモデル（Xdim-B・GT-B）。--trade と一緒に使う。--trade_model は使わない")
     ap.add_argument("--sample", action="store_true", help="確率どおりに手を選ぶ（既定は論文の評価と同じく一番高い手）")
     ap.add_argument("--games", type=int, default=1000)
     ap.add_argument("--num_envs", type=int, default=32, help="1プロセスで同時に進める対局の数")
@@ -61,6 +63,8 @@ def main():
     ap.add_argument("--shard_size", type=int, default=1000, help="1つのファイルに入れる局の数")
     ap.add_argument("--out_root", default=os.path.join(REPO_DIR, "results", "selfplay"))
     args = ap.parse_args()
+    if args.two_stage and not args.trade:
+        ap.error("--two_stage は --trade と一緒に使う")
 
     out = os.path.join(args.out_root, args.name)
     if os.path.exists(out) and os.listdir(out):
