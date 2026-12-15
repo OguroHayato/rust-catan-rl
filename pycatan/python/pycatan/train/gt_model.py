@@ -85,6 +85,17 @@ _SEAT_SCALE = (
 # 全体の行（列 0..4）：サイコロの前か、開発カードを使えるか、街道建設の残り、山札の残り、人数
 _GLOBAL_SCALE = [1.0, 1.0, 2.0, 25.0, 4.0]
 N_GLOBAL_FEATURES = len(_GLOBAL_SCALE)
+# 交易あり（gt_trade、GT-B。docs/trade_two_stage.md）のときだけ読む全体の行の列（graph_observation.rs の col::GLOBAL_TRADE_*）：
+#   5..9  申し込まれた交易の資源の増減（値は −2〜2）→ 全体のトークンの埋め込みに入れる
+#   10..12 申し込んだ人の相対の席（one-hot）→ 全体ではなく、その人の席のトークンに「申し込んだ人」の印を足す
+#          （どの相手かを席の番号の特徴量にしない。所有と同じ考え方で、相手の並べ替えに対して同じ扱いになる）
+#   13    交易を提案できるか → 全体のトークンの埋め込みに入れる
+G_TRADE_OFFER, G_TRADE_PROPOSER, G_TRADE_ALLOWED = 5, 10, 13
+_GLOBAL_TRADE_COLS = list(range(G_TRADE_OFFER, G_TRADE_OFFER + 5)) + [G_TRADE_ALLOWED]
+_GLOBAL_TRADE_SCALE = [2.0] * 5 + [1.0]
+N_TRADE_RECIPES = 120  # 交換の組み合わせ（1対1 20、2対1 60、1対2 40）。get_trade_table の (人数−1) 行ごとに1つ
+# 「その他」の行動（最後の 118 個）のうち、交易に関わる3つの位置（末尾から）
+OTHER_ACCEPT, OTHER_DECLINE, OTHER_PROPOSE = -3, -2, -1
 
 
 # ------------------------------------------------------------------ R・D の固定部分
@@ -239,6 +250,9 @@ class CatanGTModel(nn.Module):
         assert bias_mode in ("shared", "per_layer")
         self.value_mode = config.get("gt_value", "winprob")
         assert self.value_mode in ("winprob", "tanh")
+        # 交易あり（GT-B）：2段目の頭（交換 × 相手を指す）と、受ける・断るの頭を足し、全体の行の交易の列も読む。
+        # 交易なしのモデルは今までと同じ作り（同じパラメータ）のまま
+        self.trade = bool(config.get("gt_trade", False))
 
         self.num_players = n
         self.d_model = d
@@ -258,9 +272,14 @@ class CatanGTModel(nn.Module):
         self.edge_owner = nn.Embedding(3, d)
         # 席と全体は数の特徴量なので、正規化して線形で埋め込む。席の線形層は全席で共有
         self.seat_embed = nn.Linear(N_FEATURES - 1, d)
-        self.global_embed = nn.Linear(N_GLOBAL_FEATURES, d)
+        global_cols = list(range(N_GLOBAL_FEATURES)) + (_GLOBAL_TRADE_COLS if self.trade else [])
+        global_scale = _GLOBAL_SCALE + (_GLOBAL_TRADE_SCALE if self.trade else [])
+        self.global_embed = nn.Linear(len(global_cols), d)
         self.register_buffer("seat_scale", torch.tensor(_SEAT_SCALE), persistent=False)
-        self.register_buffer("global_scale", torch.tensor(_GLOBAL_SCALE), persistent=False)
+        self.register_buffer("global_cols", torch.tensor(global_cols), persistent=False)
+        self.register_buffer("global_scale", torch.tensor(global_scale), persistent=False)
+        if self.trade:
+            self.proposer_embed = nn.Parameter(torch.randn(d) * 0.02)  # 申し込んだ人の席のトークンに足す
 
         # --- 関係・距離のバイアス（ヘッドごと、初期値0） ---
         n_bias = 1 if self.shared_bias else L
@@ -289,6 +308,20 @@ class CatanGTModel(nn.Module):
             # Xdim（model.py の CatanXDimModel.value_head）と同じ作り：線形 d→d、ReLU、線形 d→1、tanh。
             # Xdim はスカラーの流れ（64次元）から出す。GT では自分の席のトークン（64次元）から出す
             self.value_head = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, 1))
+
+        if self.trade:
+            # 2段目：交換 r を相手の席 k に申し込むロジット = MLP([自分の席, 相手の席 k, 交換 r の埋め込み])。
+            # 最初の線形層は入力ごとに分けて計算し、足してから広げる（120×(n−1) 組で共有、相手の並べ替えに対して同じ扱い）
+            table = torch.tensor(pycatan.get_trade_table(n), dtype=torch.float32)
+            recipes = table[::n - 1, :5]  # [120, 5] 自分から見た資源の増減
+            assert recipes.shape[0] == N_TRADE_RECIPES and table.shape[0] == N_TRADE_RECIPES * (n - 1)
+            self.register_buffer("trade_recipes", recipes / 2.0, persistent=False)
+            self.recipe_embed = nn.Sequential(nn.Linear(5, d), nn.GELU(), nn.Linear(d, d))
+            self.trade_self = nn.Linear(d, d)
+            self.trade_opp = nn.Linear(d, d, bias=False)
+            self.trade_out = nn.Linear(d, 1)
+            # 受ける・断る：[自分の席, 申し込んだ人の席, 全体] → 2。申し込みの中身は全体の行に入っている
+            self.respond_head = nn.Sequential(nn.Linear(3 * d, d), nn.GELU(), nn.Linear(d, 2))
 
     # ---------------------------------------------------------------- R
     def owner_relations(self, tokens):
@@ -337,7 +370,10 @@ class CatanGTModel(nn.Module):
                     + self.vertex_harbor(verts[..., 2].long()))
         x_edge = self.edge_owner(owner_class(t[:, E0:S0, 0]))
         x_seat = self.seat_embed(t[:, S0:G0, 1:] / self.seat_scale)  # 列0（有効の印）はマスクに使う
-        x_global = self.global_embed(t[:, G0:G0 + 1, :N_GLOBAL_FEATURES] / self.global_scale)
+        if self.trade:
+            proposer = t[:, G0, G_TRADE_PROPOSER:G_TRADE_PROPOSER + MAX_SEATS - 1].to(x_seat.dtype)  # 席 1..3
+            x_seat = torch.cat([x_seat[:, :1], x_seat[:, 1:] + proposer.unsqueeze(-1) * self.proposer_embed], dim=1)
+        x_global = self.global_embed(t[:, G0:G0 + 1, self.global_cols] / self.global_scale)
         return torch.cat([x_tile, x_vertex, x_edge, x_seat, x_global], dim=1)
 
     def _attention_bias(self, index, owner, key_mask, dtype=None, pad=0):
@@ -394,8 +430,8 @@ class CatanGTModel(nn.Module):
 
     # ---------------------------------------------------------------- 出力の頭
     def heads(self, h, tokens):
-        """(logits [B, 19n+298], values)。values は winprob なら [B, n]、tanh なら [B, 1]（クラスの説明）。
-        行動の並びは docs/graph_obs_design.md 4節。"""
+        """(logits [B, 19n+298], values, trade_logits)。values は winprob なら [B, n]、tanh なら [B, 1]（クラスの説明）。
+        行動の並びは docs/graph_obs_design.md 4節。trade_logits は交易あり（gt_trade）のときだけ（trade_heads）、なければ None。"""
         n = self.num_players
         B = h.shape[0]
         h_tile, h_vertex, h_edge = h[:, T0:V0], h[:, V0:E0], h[:, E0:S0]
@@ -416,28 +452,56 @@ class CatanGTModel(nn.Module):
         g = torch.cat([h_seat[:, 0], h_global, opp_mean, opp_max], dim=-1)
         other = self.other_head(g)
 
+        trade_logits = None
+        if self.trade:
+            trade_logits, respond = self.trade_heads(h_seat, h_global, tokens)
+            other = torch.cat([other[:, :OTHER_ACCEPT], respond, other[:, OTHER_PROPOSE:]], dim=1)
+
         logits = torch.cat([thief, road, build, other], dim=1)
         if self.value_mode == "winprob":
             values = torch.sigmoid(self.value_head(h_seat).squeeze(-1))  # [B, n]
         else:
             values = torch.tanh(self.value_head(h_seat[:, 0]))  # [B, 1]
-        return logits, values
+        return logits, values, trade_logits
+
+    def trade_heads(self, h_seat, h_global, tokens):
+        """(trade_logits [B, 120(n−1)], respond [B, 2])。
+
+        trade_logits の並びは get_trade_table と同じ：j = 交換 r ×(n−1) ＋ (相手の相対の席 k − 1)。
+        「提案する」の1段目のロジットは other の最後の列（全体の表現 g から）。2段の合成は two_stage.py。
+        respond は受ける・断るのロジット（other の末尾から3・2番目を置き換える）。
+        """
+        n = self.num_players
+        B = h_seat.shape[0]
+        e = self.recipe_embed(self.trade_recipes.to(h_seat.dtype))  # [120, d]
+        hidden = (self.trade_self(h_seat[:, 0])[:, None, None, :]  # [B, 1, 1, d]
+                  + self.trade_opp(h_seat[:, 1:])[:, None, :, :]  # [B, 1, n−1, d]
+                  + e[None, :, None, :])  # [1, 120, 1, d]
+        trade_logits = self.trade_out(F.gelu(hidden)).reshape(B, N_TRADE_RECIPES * (n - 1))
+
+        # 申し込んだ人の席の表現（申し込まれていない局面では 0。そのとき受ける・断るは合法でない）
+        proposer = tokens[:, G0, G_TRADE_PROPOSER:G_TRADE_PROPOSER + n - 1].to(h_seat.dtype)  # [B, n−1]
+        h_proposer = (proposer.unsqueeze(-1) * h_seat[:, 1:]).sum(dim=1)
+        respond = self.respond_head(torch.cat([h_seat[:, 0], h_proposer, h_global], dim=-1))
+        return trade_logits, respond
 
     def forward(self, tokens):
-        logits, values = self.heads(self.encode(tokens), tokens)
-        return logits, values, None  # 交易なし（docs/graph_obs_design.md 4節の T2）
+        # 交易なしでは trade_logits は None（docs/graph_obs_design.md 4節の T2）
+        return self.heads(self.encode(tokens), tokens)
 
 
 class GTExportWrapper(nn.Module):
-    """ONNX の書き出し用。交易のロジット（None）を除いて (logits, win_probs) を返す。"""
+    """ONNX の書き出し用。交易なしでは (logits, win_probs)、交易あり（gt_trade）では (logits, win_probs, trade_logits)。"""
 
     def __init__(self, model):
         super().__init__()
         self.model = model
 
     def forward(self, tokens):
-        logits, win_probs, _ = self.model(tokens)
-        return logits, win_probs
+        logits, win_probs, trade_logits = self.model(tokens)
+        if trade_logits is None:
+            return logits, win_probs
+        return logits, win_probs, trade_logits
 
 
 def export_onnx(model, filename, opset_version=17):
@@ -447,10 +511,11 @@ def export_onnx(model, filename, opset_version=17):
     dummy = torch.zeros(2, N_TOKENS, N_FEATURES, device=device)
     dummy[:, S0:S0 + model.num_players, 0] = 1  # 有効な席
     value_name = "win_probs" if model.value_mode == "winprob" else "value"
+    outputs = ["logits", value_name] + (["trade_logits"] if model.trade else [])
     torch.onnx.export(
         GTExportWrapper(model), (dummy,), filename,
-        input_names=["tokens"], output_names=["logits", value_name],
-        dynamic_axes={"tokens": {0: "batch"}, "logits": {0: "batch"}, value_name: {0: "batch"}},
+        input_names=["tokens"], output_names=outputs,
+        dynamic_axes={"tokens": {0: "batch"}, **{name: {0: "batch"} for name in outputs}},
         opset_version=opset_version,
     )
 
@@ -464,7 +529,8 @@ class CatanGTPolicy(nn.Module):
     - value [B, 1]：gt_value=winprob（既定）なら自分の席（席0）の勝率。GAE と価値の MSE に、Xdim の価値の
       代わりに使う（docs/graph_obs_design.md 5-1）。他の席の勝率は今は学習に使わない（5-2、補助の損失は未実装）。
       gt_value=tanh なら Xdim と同じ形の価値（−1〜1）
-    - trade_logits：None（交易なし。4節の T2）
+    - trade_logits：交易なしでは None（4節の T2）。交易あり（GT-B、gt_trade）では2段目のロジット [B, 120(n−1)]。
+      logits の「提案する」（最後の列）と合わせて、two_stage.py で平らな行動の確率に組み立てる
     """
 
     def __init__(self, config):
@@ -472,5 +538,5 @@ class CatanGTPolicy(nn.Module):
         self.gt = CatanGTModel(config)
 
     def forward(self, boards, flats=None):
-        logits, values, _ = self.gt(boards)
-        return logits, values[:, :1], None
+        logits, values, trade_logits = self.gt(boards)
+        return logits, values[:, :1], trade_logits

@@ -1508,7 +1508,7 @@ if __name__ == "__main__":
     parser.add_argument("--omit_rpv", action="store_true", help="RPV(資源選好ベクトル)を省略")
     # GT の経路（CLAUDE.md 段階5、docs/graph_obs_design.md）。指定しなければ従来の Xdim のまま
     parser.add_argument("--model_type", type=str, default="xdim", choices=["xdim", "gt"],
-                        help="モデル。gt は Graph Transformer（--obs_format graph と --trade_deactivated が必要。graph は自動で選ぶ）")
+                        help="モデル。gt は Graph Transformer（--obs_format graph が必要。graph は自動で選ぶ。交易なしは --trade_deactivated、交易あり（GT-B）は --simple_ppo --trade_head two_stage）")
     parser.add_argument("--obs_format", type=str, default=None, choices=["xdim", "graph"],
                         help="観測の形式。省略時は --model_type に合わせる（xdim→xdim、gt→graph）")
     parser.add_argument("--gt_size", type=str, default="base", choices=["base", "large"],
@@ -1636,10 +1636,15 @@ if __name__ == "__main__":
         problems = []
         if args.obs_format != "graph":
             problems.append("--obs_format graph が必要")
-        if not args.trade_deactivated:
-            problems.append("--trade_deactivated が必要（GT はプレイヤー間の交易の頭を持たない）")
-        if args.simple_ppo or args.omit_rpv:
-            problems.append("--simple_ppo・--omit_rpv とは一緒に使えない")
+        # 交易なし（--trade_deactivated）か、交易あり（GT-B：--simple_ppo --trade_head two_stage）のどちらか。
+        # HTA の一手読みの交易（TradeExpectorNet）と、平らな1つの頭の交易は GT では使えない
+        args.gt_trade = not args.trade_deactivated
+        if args.gt_trade and not (args.simple_ppo and args.trade_head == "two_stage"):
+            problems.append("交易ありは --simple_ppo --trade_head two_stage で使う（交易なしなら --trade_deactivated）")
+        if args.trade_deactivated and args.simple_ppo:
+            problems.append("--trade_deactivated と --simple_ppo は一緒に使えない")
+        if args.omit_rpv:
+            problems.append("--omit_rpv とは一緒に使えない")
         if args.gt_value == "tanh" and args.gt_reward == "win":
             problems.append("--gt_value tanh は Xdim と同じ報酬を使うので、--gt_reward win とは一緒に使えない")
         if problems:

@@ -53,10 +53,53 @@ HTA の `CatanXDimModel` と同じ作りで、交易の頭だけを広げた。
 - HTA：クエリ（5次元）と、交換の表（相手を区別しない120行 × 資源の増減5列）の cos 類似度 × 温度 10
 - Xdim-B：クエリ（11次元）と、`get_trade_table` の全行・全列（360行 × [資源の増減5、相手の one-hot 3、相手の資源の増減3]）の cos 類似度 × 温度 10
 
+## GT-B（`CatanGTModel`、`gt_trade`）
+
+### 観測（Rust、`graph_observation.rs`）
+
+全体のトークンの空いていた列に、Xdim のベクトルの交易の列と同じ中身を入れた（特徴量の数は 33 のまま）。
+
+| 列 | 中身 |
+|---|---|
+| 5〜9 | 申し込まれた交易の資源の増減（申し込まれた人から見た値。申し込まれた局面でだけ 0 以外） |
+| 10〜12 | 申し込んだ人の相対の席（one-hot） |
+| 13 | このターンにまだ交易を提案できるか |
+
+- `cargo test`（`tokens_match_xdim_observation_with_player_trades`）：2〜4人の交易ありのランダムな対局で、Xdim のベクトルの交易の列と一致する
+- 交易なしの GT は列 0〜4 しか読まない。今までの学習済みのモデルは、そのまま読み込めて出力も変わらない（`tests/test_gt_trade.py`）
+
+### モデル（`gt_trade=True` のときだけ足す部分）
+
+| 部分 | 作り |
+|---|---|
+| 全体のトークンの埋め込み | 列 0〜4 に加えて、申し込みの中身（5〜9）と提案できるか（13）を読む |
+| 申し込んだ人 | 全体の列 10〜12 は全体の埋め込みには入れず、申し込んだ人の席のトークンの埋め込みに、学習する「申し込んだ人」のベクトルを足す（CLAUDE.md・4節 T3 の方針。どの相手かを番号の特徴量にしないので、相手の並べ替えに対して同じ扱いになる） |
+| 1段目の「提案する」 | 今までどおり「その他」の MLP の最後の列（全体の表現 g から） |
+| 2段目（交換 r × 相手 k） | `MLP([自分の席の h, 相手 k の席の h, 交換 r の埋め込み])` → 1。最初の線形層は入力ごとに計算して足し、GELU、線形 d→1。交換の埋め込みは資源の増減5次元から2層の MLP |
+| 受ける・断る | `MLP([自分の席の h, 申し込んだ人の席の h, 全体の h])` → 2。「その他」の MLP の受ける・断るの2列を置き換える |
+
+- 相手の席を並べ替えると、2段目のロジットの相手も同じように並べ替わり、ほかのロジットは変わらない（初期化直後、申し込まれた局面を含めて確認）
+- ONNX は交易ありのとき3つ目の出力 `trade_logits` を出す
+
+### 学習（`script/train.py`）
+
+- `--model_type gt --simple_ppo --trade_head two_stage` で GT-B。`args.gt_trade` は `--trade_deactivated` でないときに自動で True
+- 交易ありの GT は、この組み合わせでだけ使える（HTA の一手読みと、平らな1つの頭の交易は使えない）
+
+## 学習前のモデルでの確認（2026-12-16、16環境・24,000手、不正な手 0）
+
+| モデル | 提案 | 受ける | 断る | 提案できる場面で提案を選ぶ確率 |
+|---|---|---|---|---|
+| Xdim-B | 4,037 | 146 | 3,888 | 0.53 |
+| GT-B | 2,950 | 567 | 2,382 | 0.35 |
+
 ## 使い方
 
 ```bash
+# Xdim-B
 .venv/bin/python script/train.py --smoke --simple_ppo --trade_head two_stage
+# GT-B
+.venv/bin/python script/train.py --smoke --model_type gt --simple_ppo --trade_head two_stage --gt_value tanh
 ```
 
 - `--trade_head two_stage` は `--simple_ppo` と一緒に使う。`--trade_deactivated`・`--omit_rpv` とは使えない
@@ -64,6 +107,7 @@ HTA の `CatanXDimModel` と同じ作りで、交易の頭だけを広げた。
 
 ## まだやっていないこと
 
-- GT-B：全体のトークンに申し込みの中身などの列を足す（Rust）、相手を指す2段目の頭、受ける・断るの頭
-- ONNX の書き出しと、JSettlers 用のエージェント（合成は `two_stage_log_probs_np`）
+- `script/export_onnx.py` の GT-B 対応（出力が3つになる）と、JSettlers 用のエージェント（合成は `two_stage_log_probs_np`）
+- JSettlers で SmartBot から申し込まれたとき、局面が `TradeSupposed` になり、観測に申し込みが入るかの確認
+- 評価器（evaluator）を動かしての確認（試運転では止まっている）
 - 自己対戦の記録

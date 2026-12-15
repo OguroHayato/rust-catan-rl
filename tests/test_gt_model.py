@@ -149,7 +149,7 @@ def test_output_shapes(n):
     with torch.no_grad():
         logits, win_probs, trade_logits = model(tokens)
         h = model.encode(tokens)
-        logits2, win_probs2 = model.heads(h, tokens)
+        logits2, win_probs2, _ = model.heads(h, tokens)
     B = tokens.shape[0]
     assert logits.shape == (B, action_dim(n)) and logits.dtype == torch.float32
     assert win_probs.shape == (B, n)
@@ -337,12 +337,12 @@ def test_heads_follow_action_layout():
     tokens, _ = sample_tokens(n)
     with torch.no_grad():
         h = model.encode(tokens)
-        base, _ = model.heads(h, tokens)
+        base, _, _ = model.heads(h, tokens)
 
         def changed(row):
             h2 = h.clone()
             h2[:, row] += torch.randn_like(h2[:, row])
-            logits, _ = model.heads(h2, tokens)
+            logits, _, _ = model.heads(h2, tokens)
             return set(torch.nonzero((logits - base).abs().amax(dim=0) > 1e-6).flatten().tolist())
 
         for v in (0, 17, NV - 1):
