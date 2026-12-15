@@ -97,3 +97,16 @@ def test_gt_reward_with_tanh_value(train):
     cfg = {**BASE, "model_type": "gt", "gt_value": "tanh"}
     assert np.allclose(train.episode_reward(cfg, winner=2, vp_diff=VP_DIFF), train.episode_reward(BASE, winner=2, vp_diff=VP_DIFF))
     assert np.allclose(train.episode_reward(cfg), [-1 / 3] * 4)
+
+
+def test_value_target_clipped_only_for_winprob(train):
+    """価値の目標を 0〜1 に収めるのは、GT の価値が勝率（シグモイド）のときだけ。Xdim と tanh は従来どおり。"""
+    assert train.value_target_clipped({"model_type": "gt"})  # 既定は winprob
+    assert train.value_target_clipped({"model_type": "gt", "gt_value": "winprob"})
+    assert not train.value_target_clipped({"model_type": "gt", "gt_value": "tanh"})
+    assert not train.value_target_clipped({"model_type": "xdim"})
+    assert not train.value_target_clipped({})
+    # 既定の報酬では、勝者の目標は 1 を、平均より点の低い敗者は 0 を、はみ出しうる（だから収める）
+    cfg = {"model_type": "gt", "num_players": 4, "vp_reward": 0.02, "draw_reward": -1 / 3}
+    r = train.episode_reward(cfg, winner=0, vp_diff=np.array([3.0, -1.0, -1.0, -1.0]))
+    assert r[0] > 1 and r[1] < 0

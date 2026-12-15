@@ -93,6 +93,12 @@ def episode_reward(config, winner=None, vp_diff=None):
     return reward
 
 
+def value_target_clipped(config):
+    """価値の学習の目標を 0〜1 に収めるか。GT の価値が各席の勝率（シグモイド）のときだけ True。
+    Xdim と --gt_value tanh は従来どおり（tanh は −1〜1 で、目標はその中に収まる）"""
+    return config.get("model_type", "xdim") == "gt" and config.get("gt_value", "winprob") == "winprob"
+
+
 def resolve_policy_model(name):
     return {
         "CatanXDimModel": CatanXDimModel,
@@ -1017,6 +1023,8 @@ class Learner:
         self.reporter = Reporter(monitor, "learner", config.get("monitor_interval", 60.0), self.device)
         self.num_opponents = config["num_players"] - 1
         seed_process(sub_seed(config.get("seed"), "learner"))  # モデルの初期値とミニバッチの並び
+        # GT の価値が勝率（シグモイド）のときだけ、価値の目標を 0〜1 に収める（docs/graph_obs_design.md 5-3）
+        self.clip_value_target = value_target_clipped(config)
 
         self.save_dir = os.path.join(self.config["exp_dir"], "checkpoints")
         self.log_path = os.path.join(self.config["exp_dir"], "train_log.csv")
@@ -1318,6 +1326,10 @@ class Learner:
             all_log_probs = all_log_probs[is_learner] # Bufferから来た過去の確率
             flat_adv_targets = flat_adv_targets[is_learner]
             flat_v_targets = flat_v_targets[is_learner]
+            if self.clip_value_target:
+                # GT の勝率（シグモイド、0〜1）は、報酬の勝利点の差の項や打ち切り（-1/12）で 0〜1 をはみ出す
+                # 目標に届かない。価値の MSE の目標だけ 0〜1 に収める（アドバンテージと方策の更新は変えない）
+                flat_v_targets = flat_v_targets.clamp(0.0, 1.0)
 
             all_raw_actions = raw_actions[is_learner]
             all_trade_masks = all_trade_masks[is_learner]
