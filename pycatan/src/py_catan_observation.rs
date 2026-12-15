@@ -294,9 +294,9 @@ impl PyCatanObservation {
         hidden
     }
 
-    fn generate_board_or_tokens(format: PyObservationFormat, player: PlayerId, state: &State, phase: &Phase) -> (Array3<i8>, Option<Array2<i8>>) {
+    fn generate_board_or_tokens(format: PyObservationFormat, player: PlayerId, state: &State, phase: &Phase, trade_allowed: bool) -> (Array3<i8>, Option<Array2<i8>>) {
         if format.graph {
-            (Array3::<i8>::zeros((0, 0, 0)), Some(graph_observation::generate_tokens(player, state, phase)))
+            (Array3::<i8>::zeros((0, 0, 0)), Some(graph_observation::generate_tokens(player, state, phase, trade_allowed)))
         } else {
             (PyCatanObservation::generate_board(format, player, state), None)
         }
@@ -304,7 +304,7 @@ impl PyCatanObservation {
 
     pub(crate) fn new_array(format: PyObservationFormat, player: PlayerId, state: &State, phase: &Phase, normal_legal_actions: Array1<bool>, trade_legal_actions: Array1<bool>, trade_allowed: bool) -> PyCatanObservation {
         // # BOARD（graph のときは盤面を作らず、トークンの行列を作る）
-        let (board, tokens) = PyCatanObservation::generate_board_or_tokens(format, player, state, phase);
+        let (board, tokens) = PyCatanObservation::generate_board_or_tokens(format, player, state, phase, trade_allowed);
 
         // # FLAT
         let flat = PyCatanObservation::generate_flat(player, state, phase, trade_allowed);
@@ -331,7 +331,7 @@ impl PyCatanObservation {
     pub(crate) fn new_python_array(format: PyObservationFormat, player: PlayerId, py_state: &PythonState, state: &State, phase: &Phase, normal_legal_actions: Array1<bool>, trade_legal_actions: Array1<bool>, trade_allowed: bool) -> PyCatanObservation {
         // # BOARD（graph のときは PythonState の盤面は使わない）
         let (board, tokens) = if format.graph {
-            PyCatanObservation::generate_board_or_tokens(format, player, state, phase)
+            PyCatanObservation::generate_board_or_tokens(format, player, state, phase, trade_allowed)
         } else {
             (py_state.boards[player.to_usize()].clone(), None)
         };

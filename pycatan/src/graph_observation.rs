@@ -76,6 +76,11 @@ pub mod col {
     pub const GLOBAL_ROAD_BUILDING: usize = 2; // 0、残り1本 1、残り2本 2
     pub const GLOBAL_DEV_DECK: usize = 3;
     pub const GLOBAL_PLAYER_COUNT: usize = 4;
+    // 交易（GT-B、docs/trade_two_stage.md）。交易なしの対局ではすべて0のまま
+    pub const GLOBAL_TRADE_OFFER: usize = 5; // 5列。申し込まれた側から見た資源の増減（Xdim のベクトルの交易の5列と同じ）
+    pub const GLOBAL_TRADE_PROPOSER: usize = 10; // MAX_SEATS-1 列。申し込んだ人の相対の席 k を列 10+k-1 に1
+    pub const GLOBAL_TRADE_ALLOWED: usize = 13; // このターンにまだ交易を提案できるか（Xdim の trade allowed と同じ）
+    pub const GLOBAL_USED: usize = 14; // 全体の行で使っている列の数
 }
 
 fn harbor_code(harbor: Harbor) -> i8 {
@@ -87,7 +92,7 @@ fn harbor_code(harbor: Harbor) -> i8 {
 }
 
 /// 手番の人 `player` から見たトークンの行列を作る
-pub fn generate_tokens(player: PlayerId, state: &State, phase: &Phase) -> Array2<i8> {
+pub fn generate_tokens(player: PlayerId, state: &State, phase: &Phase, trade_allowed: bool) -> Array2<i8> {
     let player_count = state.player_count();
     let layout = state.get_layout();
     let mut t = Array2::<i8>::zeros((N_TOKENS, N_FEATURES));
@@ -183,6 +188,18 @@ pub fn generate_tokens(player: PlayerId, state: &State, phase: &Phase) -> Array2
     }
     t[(g, col::GLOBAL_DEV_DECK)] = state.get_development_cards().total() as i8;
     t[(g, col::GLOBAL_PLAYER_COUNT)] = player_count as i8;
+    // 申し込まれた交易（観測を受けるのは申し込まれた本人だけ）。PyCatanObservation::generate_flat と同じ中身
+    if let Phase::Turn { player: _, turn_phase: TurnPhase::TradeSupposed(partner), development_phase: _ } = phase {
+        let diff = state.get_trade_offer() - state.get_trade_wanted();
+        for r in 0..Resource::COUNT {
+            t[(g, col::GLOBAL_TRADE_OFFER + r)] = diff[r] as i8;
+        }
+        let k = relative::player_id_to_relative(*partner, state.get_trade_supposer(), player_count).to_usize();
+        t[(g, col::GLOBAL_TRADE_PROPOSER + k - 1)] = 1; // 申し込んだ人は申し込まれた人と別なので k >= 1
+    }
+    if trade_allowed {
+        t[(g, col::GLOBAL_TRADE_ALLOWED)] = 1;
+    }
 
     t
 }
@@ -362,6 +379,9 @@ mod tests {
         rng: SmallRng,
         picks: usize,
         stats: Rc<RefCell<Stats>>,
+        /// プレイヤー間の交易を使うか。使うときは1ターンに1回まで提案する（学習の --trade_limit 1 と同じ）
+        trades: bool,
+        proposed_this_turn: bool,
     }
 
     #[derive(Default)]
@@ -370,13 +390,14 @@ mod tests {
         cities: usize,
         thief_moved: usize,
         opponent_new_dev: usize,
+        trade_offers_seen: usize,
     }
 
-    fn check(player: PlayerId, state: &State, phase: &Phase, stats: &mut Stats) {
+    fn check(player: PlayerId, state: &State, phase: &Phase, trade_allowed: bool, stats: &mut Stats) {
         let format = PyObservationFormat::default();
-        let tokens = generate_tokens(player, state, phase);
+        let tokens = generate_tokens(player, state, phase, trade_allowed);
         let board = PyCatanObservation::generate_board(format, player, state);
-        let flat = PyCatanObservation::generate_flat(player, state, phase, false);
+        let flat = PyCatanObservation::generate_flat(player, state, phase, trade_allowed);
         let n = state.player_count() as usize;
         let layout = state.get_layout();
         assert_eq!(tokens.dim(), (N_TOKENS, N_FEATURES));
@@ -492,7 +513,20 @@ mod tests {
         for r in 0..N_EDGES {
             assert!(tokens.row(EDGE_OFFSET + r).iter().skip(1).all(|&v| v == 0));
         }
-        assert!(g.iter().skip(5).all(|&v| v == 0));
+        // 交易の列（Xdim のベクトルの交易の列：申し込みの5、申し込んだ人 n-1、交易してよいか1）
+        let c_trade = c_state + 4;
+        for r in 0..5 {
+            assert_eq!(g[col::GLOBAL_TRADE_OFFER + r], flat[c_trade + r]);
+        }
+        for k in 1..MAX_SEATS {
+            let expected = if k < n { flat[c_trade + 5 + k - 1] } else { 0 };
+            assert_eq!(g[col::GLOBAL_TRADE_PROPOSER + k - 1], expected);
+        }
+        assert_eq!(g[col::GLOBAL_TRADE_ALLOWED], flat[c_trade + 5 + n - 1]);
+        if (0..MAX_SEATS - 1).any(|k| g[col::GLOBAL_TRADE_PROPOSER + k] != 0) {
+            stats.trade_offers_seen += 1;
+        }
+        assert!(g.iter().skip(col::GLOBAL_USED).all(|&v| v == 0));
         stats.checked += 1;
     }
 
@@ -500,17 +534,24 @@ mod tests {
         fn new_game(&mut self, position: PlayerId, _state: &State) {
             self.position = position;
             self.picks = 0;
+            self.proposed_this_turn = false;
         }
         fn pick_action(&mut self, phase: &Phase, state: &State) -> Action {
             self.picks += 1;
             if self.picks > 1500 {
                 return Action::Exit;
             }
-            check(self.position, state, phase, &mut self.stats.borrow_mut());
+            let trade_allowed = self.trades && !self.proposed_this_turn;
+            check(self.position, state, phase, trade_allowed, &mut self.stats.borrow_mut());
             let mut possible = Vec::new();
-            generate_possible_actions(&mut possible, self.position, state, false, true);
-            let legal: Vec<Action> = possible.into_iter().filter(|a| legal::legal(phase, state, *a, false).is_ok()).collect();
+            generate_possible_actions(&mut possible, self.position, state, self.trades, true);
+            let legal: Vec<Action> = possible.into_iter().filter(|a| legal::legal(phase, state, *a, trade_allowed).is_ok()).collect();
             let action = legal[self.rng.random_range(0..legal.len())];
+            match action {
+                Action::TradePlayers { .. } => self.proposed_this_turn = true,
+                Action::EndTurn => self.proposed_this_turn = false,
+                _ => {}
+            }
             if let Action::MoveThief { .. } = action {
                 self.stats.borrow_mut().thief_moved += 1;
             }
@@ -523,23 +564,42 @@ mod tests {
         fn results(&mut self, _state: &State, _winner: PlayerId) {}
     }
 
+    fn play_checking_games(players: usize, trades: bool, seed: u64) -> Rc<RefCell<Stats>> {
+        let stats = Rc::new(RefCell::new(Stats::default()));
+        let mut game = Game::with_seed(seed + players as u64);
+        for i in 0..players {
+            game.add_player(Box::new(CheckingPlayer {
+                position: PlayerId::NONE,
+                rng: SmallRng::seed_from_u64(1000 * players as u64 + i as u64 + seed),
+                picks: 0,
+                stats: stats.clone(),
+                trades,
+                proposed_this_turn: false,
+            }));
+        }
+        for _ in 0..3 {
+            let _ = game.setup_and_play();
+        }
+        stats
+    }
+
+    #[test]
+    fn tokens_match_xdim_observation_with_player_trades() {
+        // 交易ありの対局で、全体のトークンの交易の列が Xdim のベクトルの交易の列と一致する
+        init_global_possible_actions(4);
+        for players in 2..=4usize {
+            let stats = play_checking_games(players, true, 200);
+            let s = stats.borrow();
+            println!("players={} checked={} trade_offers_seen={}", players, s.checked, s.trade_offers_seen);
+            assert!(s.checked > 1000 && s.trade_offers_seen > 0, "players={}", players);
+        }
+    }
+
     #[test]
     fn tokens_match_xdim_observation_in_random_games() {
         init_global_possible_actions(4);
         for players in 2..=4usize {
-            let stats = Rc::new(RefCell::new(Stats::default()));
-            let mut game = Game::with_seed(100 + players as u64);
-            for i in 0..players {
-                game.add_player(Box::new(CheckingPlayer {
-                    position: PlayerId::NONE,
-                    rng: SmallRng::seed_from_u64(1000 * players as u64 + i as u64),
-                    picks: 0,
-                    stats: stats.clone(),
-                }));
-            }
-            for _ in 0..3 {
-                let _ = game.setup_and_play();
-            }
+            let stats = play_checking_games(players, false, 100);
             let s = stats.borrow();
             println!(
                 "players={} checked={} cities_seen={} thief_moves={} opponent_new_dev_seen={}",
