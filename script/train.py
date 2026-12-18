@@ -707,6 +707,34 @@ class Actor:
             print("Actor encountered an exception:", e)
             raise e
 
+# 再開時に、評価の対戦相手として保存されている版。重みの版の番号は Learner の起動ごとに 0 から数え直すので、
+# 前の起動で保存された相手の番号は今の番号と比べられない。この値で「保存ファイルから戻した」ことを表す
+RESTORED_OPPONENT_VERSION = -1
+
+
+def restore_eval_opponent(path, opponent_model, opponent_trade_model, initial_weights, initial_version, device):
+    """評価の対戦相手の重みを読み込み、その版の番号を返す（どの経路でも必ず返す）。
+
+    保存ファイルがあればそれを使い RESTORED_OPPONENT_VERSION を返す。ない・読めないときは
+    Learner の今の重みを使い initial_version を返す。
+    以前は保存ファイルから戻したときに版の番号が設定されず、再開後の最初の記録で
+    AttributeError になって評価が止まっていた（学習は続く）。
+    """
+    if os.path.exists(path):
+        try:
+            checkpoint = torch.load(path, map_location=device)
+            opponent_model.load_state_dict(checkpoint["policy"])
+            opponent_trade_model.load_state_dict(checkpoint["trade"])
+            print(f"[Evaluator] Resumed opponent")
+            return RESTORED_OPPONENT_VERSION
+        except Exception as e:
+            print(f"[Evaluator] Failed to load opponent checkpoint: {e}. Using initial weights.")
+    # チェックポイントがなければ初期重みを使用
+    opponent_model.load_state_dict(initial_weights["policy"])
+    opponent_trade_model.load_state_dict(initial_weights["trade"])
+    return initial_version
+
+
 @ray.remote
 class Evaluator:
     def __init__(self, learner_ref, config):
@@ -765,22 +793,10 @@ class Evaluator:
         self.writer = SummaryWriter(log_dir=os.path.join(self.config["exp_dir"], "tensorboard", "evaluator"))
 
         # Opponentの復元
-        if os.path.exists(self.opponent_ckpt_path):
-            try:
-                checkpoint = torch.load(self.opponent_ckpt_path, map_location=self.device)
-                self.opponent_model.load_state_dict(checkpoint["policy"])
-                self.opponent_trade_model.load_state_dict(checkpoint["trade"])
-                print(f"[Evaluator] Resumed opponent")
-            except Exception as e:
-                print(f"[Evaluator] Failed to load opponent checkpoint: {e}. Using initial weights.")
-                self.opponent_model.load_state_dict(initial_weights["policy"])
-                self.opponent_trade_model.load_state_dict(initial_weights["trade"])
-                self.opponent_version = initial_version
-        else:
-            # チェックポイントがなければ初期重みを使用
-            self.opponent_model.load_state_dict(initial_weights["policy"])
-            self.opponent_trade_model.load_state_dict(initial_weights["trade"])
-            self.opponent_version = initial_version
+        self.opponent_version = restore_eval_opponent(
+            self.opponent_ckpt_path, self.opponent_model, self.opponent_trade_model,
+            initial_weights, initial_version, self.device,
+        )
         self.opponent_model.eval()
         self.opponent_trade_model.eval()
 
@@ -937,6 +953,8 @@ class Evaluator:
                 print(f"[Evaluator] Updating opponent model at step {self.step}")
                 self.opponent_model.load_state_dict(self.model.state_dict())
                 self.opponent_trade_model.load_state_dict(self.trade_model.state_dict())
+                # 以前はここで版の番号を更新せず、記録の3列目が起動時の番号のままだった
+                self.opponent_version = self.last_weights_version
                 torch.save(
                     {
                         "policy": self.opponent_model.state_dict(),
