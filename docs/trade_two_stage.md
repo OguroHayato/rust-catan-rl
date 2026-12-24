@@ -9,9 +9,11 @@
 | HTA（公開の学習済みモデル） | Xdim | 受けてもらえるかの予測（TradeExpectorNet）＋一手読み |
 | Xdim-B | Xdim | PPO の手として2段で選ぶ（この文書） |
 | GT-B | GT | 同上。2段目の頭だけ GT 用 |
+| GT＋Flat | GT | PPO の手として、通常の手と1つに並べて選ぶ（論文の Flat PPO の GT 版。2026-12-24 追加、下の「GT＋Flat」） |
 
 - Xdim-B 対 HTA：表現は同じで、交易の仕組みだけが違う
 - GT-B 対 Xdim-B：交易の仕組みと学習の条件は同じで、表現だけが違う
+- GT＋Flat 対 GT-B：ネットワークも同じで、2段に分けて正規化するかだけが違う
 
 ## 行動の並び
 
@@ -84,7 +86,22 @@ HTA の `CatanXDimModel` と同じ作りで、交易の頭だけを広げた。
 ### 学習（`script/train.py`）
 
 - `--model_type gt --simple_ppo --trade_head two_stage` で GT-B。`args.gt_trade` は `--trade_deactivated` でないときに自動で True
-- 交易ありの GT は、この組み合わせでだけ使える（HTA の一手読みと、平らな1つの頭の交易は使えない）
+- 交易ありの GT は、`--trade_head two_stage`（GT-B）か `flat`（GT＋Flat）で使う。HTA の一手読みは使えない
+
+## GT＋Flat（`--trade_head flat`、2026-12-24）
+
+論文では、交易を普通の手として1つに並べた Flat PPO（Xdim）は、交易なしより弱い（45.1% 対 50.1%）。GT-B は交易なしの GT より弱くなっていないが、それが GT の表現のおかげか、2段の構造のおかげかを分けるための実験。
+
+- 部品とパラメータは GT-B と同じ。モデルの出口で `[通常の手 373, 交易 360]` を1つに並べ、733 通りの1つの softmax で選ぶ。1段目の「提案する」の1枠は使わない
+- 学習側の計算は、従来の `--simple_ppo`（Xdim の Flat PPO）と同じ経路をそのまま通る
+- 論文の Flat PPO との違い：交易のロジットは、全結合の1つの層ではなく、GT-B の「交換 × 相手」の頭から出す
+- ONNX は `logits`（733）と `value` の2つ。評価では `--two_stage` の代わりに `--flat_trade` を付ける。取り違えると、出力の形が合わないのでエラーで止まる
+- 自己対戦の記録（`script/record_selfplay.py`）は、まだ対応していない
+
+```bash
+python script/train.py --model_type gt --gt_value tanh --simple_ppo --trade_head flat ...
+python script/run_parallel_experiment.py --trade --flat_trade --model_type gt --model exports/<実験名>/main_model.onnx --id ... --games 500
+```
 
 ## 学習前のモデルでの確認（2026-12-16、16環境・24,000手、不正な手 0）
 

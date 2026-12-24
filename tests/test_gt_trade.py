@@ -83,6 +83,40 @@ def test_output_shapes_and_two_stage():
     assert (lp.exp()[~masks] == 0).all()
 
 
+def test_flat_uses_the_same_network_as_two_stage():
+    """GT＋Flat（--trade_head flat）は GT-B と同じ部品・同じ値で、並べ方（正規化の仕方）だけが違う"""
+    tokens, masks = trade_samples()
+    b, flat = make_model(trade_head="two_stage"), make_model(trade_head="flat")
+    assert {k: v.shape for k, v in b.state_dict().items()} == {k: v.shape for k, v in flat.state_dict().items()}
+    flat.load_state_dict(b.state_dict())
+    with torch.no_grad():
+        main, value_b, trade = b(tokens)
+        logits, value, none = flat(tokens)
+    assert none is None and logits.shape == masks.shape == (tokens.shape[0], M + T)
+    torch.testing.assert_close(logits, torch.cat([main[:, :M], trade], dim=1))  # 「提案する」の1枠だけ使わない
+    torch.testing.assert_close(value, value_b)
+    # 学習の各所では、モデルの出力をそのまま使う（従来の --simple_ppo と同じ）
+    assert two_stage.flat_policy_logits({"trade_head": "flat"}, logits, none, masks) is logits
+    # 提案できる局面では、2段とは違う方策になる
+    can_trade = masks[:, M:].any(dim=1)
+    lp_flat = torch.log_softmax(logits.masked_fill(~masks, -1e9), dim=-1)
+    lp_b = two_stage.two_stage_log_probs(main, trade, masks)
+    assert not torch.allclose(lp_flat[can_trade].exp(), lp_b[can_trade].exp(), atol=1e-3)
+    # 提案できない局面では、方策は同じ
+    torch.testing.assert_close(lp_flat[~can_trade].exp(), lp_b[~can_trade].exp(), atol=1e-5, rtol=1e-4)
+
+
+def test_flat_trains_trade_and_respond_heads():
+    """平らな方策の損失から、交易の頭と受ける・断るの頭に勾配が流れる"""
+    tokens, masks = trade_samples()
+    model = make_model(trade_head="flat").train()
+    logits, _, _ = model(tokens)
+    lp = torch.log_softmax(logits.masked_fill(~masks, -1e9), dim=-1)
+    (lp * masks).sum().backward()
+    for name in ("trade_out.weight", "trade_opp.weight", "recipe_embed.0.weight", "respond_head.0.weight", "proposer_embed"):
+        assert model.get_parameter(name).grad.abs().sum() > 0, name
+
+
 def permute_with_proposer(tokens, perm):
     out = permute_opponents(tokens, perm, N)
     for old, new in enumerate(perm):

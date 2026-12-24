@@ -37,6 +37,8 @@ def run_worker(worker_id, port, args, gpu_id=None):
         cmd.append("--trade")
     if args.two_stage:
         cmd.append("--two_stage")
+    if args.flat_trade:
+        cmd.append("--flat_trade")
     cmd.extend(["--model_type", args.model_type])
     if args.is_fast:
         cmd.append("--is_fast")
@@ -68,6 +70,7 @@ def main():
     parser.add_argument('--trade', action='store_true', help='Enable trade')
     parser.add_argument('--model_type', default='xdim', choices=['xdim', 'gt'], help='自分のボットのモデルの種類（gt は GT の ONNX）')
     parser.add_argument('--two_stage', action='store_true', help='交易を PPO の手として2段で選ぶモデル（Xdim-B・GT-B）。--trade と一緒に使う')
+    parser.add_argument('--flat_trade', action='store_true', help='交易も通常の手と1つに並べて選ぶモデル（GT＋Flat）。--trade と一緒に使う')
     parser.add_argument('--is_fast', action='store_true', help='Use fast bots')
     parser.add_argument('--result_dir', default='results', help='Result directory')
     parser.add_argument('--save_messages', action='store_true',

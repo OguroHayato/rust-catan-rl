@@ -20,6 +20,7 @@ def main():
     parser.add_argument('--trade', action='store_true', help='Enable trade actions in the agents')
     parser.add_argument('--model_type', default='xdim', choices=['xdim', 'gt'], help='MyBot_1 のモデルの種類（gt は GT の ONNX）')
     parser.add_argument('--two_stage', action='store_true', help='交易を PPO の手として2段で選ぶモデル（Xdim-B・GT-B）。--trade と一緒に使う')
+    parser.add_argument('--flat_trade', action='store_true', help='交易も通常の手と1つに並べて選ぶモデル（GT＋Flat）。--trade と一緒に使う')
     parser.add_argument('--is_fast', action='store_true', help='Use fast Java bots instead of smart ones')
     parser.add_argument('--result_dir', default='results', help='Directory to save result logs')
     parser.add_argument('--port', type=int, default=8880, help='Port number of JSettlers server')
@@ -82,6 +83,8 @@ def main():
         cmd_mybot.append("--enable_trade")
     if args.two_stage:
         cmd_mybot.append("--two_stage")
+    if args.flat_trade:
+        cmd_mybot.append("--flat_trade")
     cmd_mybot.extend(["--model_type", args.model_type])
     if message_log:
         cmd_mybot.extend(["--message_log", message_log])
@@ -211,6 +214,7 @@ def main():
                     "model": main_model_path,  # 本家では未定義の model_path_1 を参照していた
                     "model_type": args.model_type,
                     "two_stage": args.two_stage,
+                    "flat_trade": args.flat_trade,
                     # 自分のボットが手を決められず、ターン終了で代わりにした回数（jsettlers_bot.make_decision）。
                     # 0 でなければ観測の変換やモデルに問題がある（負けても普通の対局に見えるので数える）
                     "decision_errors": 0,

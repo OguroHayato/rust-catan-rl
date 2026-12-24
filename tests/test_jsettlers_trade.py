@@ -13,7 +13,7 @@ import torch
 pycatan = pytest.importorskip("pycatan")
 pytest.importorskip("onnxruntime")
 gt_model = pytest.importorskip("pycatan.train.gt_model")
-from pycatan.jsettlers.agents import TwoStageTradeAgent  # noqa: E402
+from pycatan.jsettlers.agents import FlatTradeAgent, TwoStageTradeAgent  # noqa: E402
 from pycatan.train.two_stage import two_stage_log_probs  # noqa: E402
 
 G0 = gt_model.G0
@@ -108,6 +108,52 @@ def test_agent_rejects_model_without_trade_head(tmp_path):
         TwoStageTradeAgent({"main_model": path}, "cpu", model_type="gt")
     with pytest.raises(ValueError, match="合わない"):
         TwoStageTradeAgent({"main_model": path}, "cpu", model_type="xdim")
+
+
+def test_flat_agent_matches_training_policy(tmp_path):
+    """GT＋Flat のエージェントの確率が、学習の方策（733 通りの1つの softmax）と一致し、選ぶ手は合法"""
+    torch.manual_seed(0)
+    model = gt_model.CatanGTModel({"num_players": 4, "gt_trade": True, "gt_value": "tanh", "trade_head": "flat"}).eval()
+    path = str(tmp_path / "gt_flat.onnx")
+    gt_model.export_onnx(model, path)
+    config = {"main_model": path, "action_dim": 374, "trade_action_dim": 360}
+    agent = FlatTradeAgent(config, "cpu", model_type="gt")
+    assert [o.name for o in agent.session.get_outputs()] == ["logits", "value"]
+
+    env = pycatan.MultiVecEnvState(4, players=4, trade_activated=True, obs_format="graph", seed=3)
+    rng = np.random.default_rng(0)
+    chosen, trades = set(), 0
+    for _ in range(80):
+        for i in range(4):
+            board, flat = env.current_boards[i], env.current_flats[i]
+            normal, trade = env.current_normal_legal_masks[i], env.current_trade_legal_masks[i]
+            lp = agent.flat_log_probs(board, flat, normal, trade)
+            legal = np.concatenate([normal[:-1], trade]).astype(bool)[None]
+            with torch.no_grad():
+                logits = model(torch.from_numpy(board[None].astype(np.float32)))[0]
+            ref = torch.log_softmax(logits.masked_fill(~torch.from_numpy(legal), -1e9), dim=-1).numpy()
+            np.testing.assert_allclose(lp[legal], ref[legal], atol=1e-4)
+            a = agent.act(board, flat, normal, trade)
+            assert legal[0, a] and a == int(np.where(legal, ref, -np.inf).argmax())
+            chosen.add(a)
+            trades += bool(trade.any())
+        masks = np.concatenate([env.current_normal_legal_masks[:, :-1], env.current_trade_legal_masks], axis=1)
+        env.step(np.array([rng.choice(np.flatnonzero(m)) for m in masks], dtype=np.uint16))
+        for i in range(4):
+            if env.dones[i]:
+                env.start(i)
+    for i in range(4):
+        env.reset(i)
+        env.get_history(i)
+    env.close()
+    assert len(chosen) > 3 and trades > 5
+
+    # 取り違えたら止まる：Flat のモデルを2段用に、GT-B のモデルを Flat 用に読ませる
+    with pytest.raises(ValueError, match="2段目の交易の出力がない"):
+        TwoStageTradeAgent(config, "cpu", model_type="gt")
+    _, path_b = gt_b_onnx(tmp_path)
+    with pytest.raises(ValueError, match="平らに並べたモデルではない"):
+        FlatTradeAgent({**config, "main_model": path_b}, "cpu", model_type="gt")
 
 
 @pytest.mark.parametrize("me", [0, 1, 2, 3])

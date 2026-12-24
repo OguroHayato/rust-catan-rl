@@ -253,6 +253,9 @@ class CatanGTModel(nn.Module):
         # 交易あり（GT-B）：2段目の頭（交換 × 相手を指す）と、受ける・断るの頭を足し、全体の行の交易の列も読む。
         # 交易なしのモデルは今までと同じ作り（同じパラメータ）のまま
         self.trade = bool(config.get("gt_trade", False))
+        # GT＋Flat（--trade_head flat）：GT-B と同じ部品のまま、通常の手（「提案する」を除く）と交易を1つに並べて
+        # logits に出す（論文の Flat PPO と同じ形、4人戦で 733）。「提案する」の1枠は使わない
+        self.trade_flat = self.trade and config.get("trade_head", "two_stage") == "flat"
 
         self.num_players = n
         self.d_model = d
@@ -431,7 +434,8 @@ class CatanGTModel(nn.Module):
     # ---------------------------------------------------------------- 出力の頭
     def heads(self, h, tokens):
         """(logits [B, 19n+298], values, trade_logits)。values は winprob なら [B, n]、tanh なら [B, 1]（クラスの説明）。
-        行動の並びは docs/graph_obs_design.md 4節。trade_logits は交易あり（gt_trade）のときだけ（trade_heads）、なければ None。"""
+        行動の並びは docs/graph_obs_design.md 4節。trade_logits は交易あり（gt_trade）のときだけ（trade_heads）、なければ None。
+        GT＋Flat（trade_flat）では、交易も logits の末尾に並べて [B, 19n+297 + 120(n−1)] にし、trade_logits は None。"""
         n = self.num_players
         B = h.shape[0]
         h_tile, h_vertex, h_edge = h[:, T0:V0], h[:, V0:E0], h[:, E0:S0]
@@ -458,6 +462,9 @@ class CatanGTModel(nn.Module):
             other = torch.cat([other[:, :OTHER_ACCEPT], respond, other[:, OTHER_PROPOSE:]], dim=1)
 
         logits = torch.cat([thief, road, build, other], dim=1)
+        if self.trade_flat:
+            logits = torch.cat([logits[:, :OTHER_PROPOSE], trade_logits.to(logits.dtype)], dim=1)
+            trade_logits = None
         if self.value_mode == "winprob":
             values = torch.sigmoid(self.value_head(h_seat).squeeze(-1))  # [B, n]
         else:
@@ -491,7 +498,7 @@ class CatanGTModel(nn.Module):
 
 
 class GTExportWrapper(nn.Module):
-    """ONNX の書き出し用。交易なしでは (logits, win_probs)、交易あり（gt_trade）では (logits, win_probs, trade_logits)。"""
+    """ONNX の書き出し用。交易なしと GT＋Flat では (logits, win_probs)、GT-B では (logits, win_probs, trade_logits)。"""
 
     def __init__(self, model):
         super().__init__()
@@ -511,7 +518,7 @@ def export_onnx(model, filename, opset_version=17):
     dummy = torch.zeros(2, N_TOKENS, N_FEATURES, device=device)
     dummy[:, S0:S0 + model.num_players, 0] = 1  # 有効な席
     value_name = "win_probs" if model.value_mode == "winprob" else "value"
-    outputs = ["logits", value_name] + (["trade_logits"] if model.trade else [])
+    outputs = ["logits", value_name] + (["trade_logits"] if model.trade and not model.trade_flat else [])
     torch.onnx.export(
         GTExportWrapper(model), (dummy,), filename,
         input_names=["tokens"], output_names=outputs,
@@ -530,7 +537,8 @@ class CatanGTPolicy(nn.Module):
       代わりに使う（docs/graph_obs_design.md 5-1）。他の席の勝率は今は学習に使わない（5-2、補助の損失は未実装）。
       gt_value=tanh なら Xdim と同じ形の価値（−1〜1）
     - trade_logits：交易なしでは None（4節の T2）。交易あり（GT-B、gt_trade）では2段目のロジット [B, 120(n−1)]。
-      logits の「提案する」（最後の列）と合わせて、two_stage.py で平らな行動の確率に組み立てる
+      logits の「提案する」（最後の列）と合わせて、two_stage.py で平らな行動の確率に組み立てる。
+      GT＋Flat（--trade_head flat）では None で、交易は logits の末尾に並ぶ
     """
 
     def __init__(self, config):

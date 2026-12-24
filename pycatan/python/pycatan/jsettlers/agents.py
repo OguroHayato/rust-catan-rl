@@ -114,21 +114,25 @@ class TwoStageTradeAgent:
         expected = ["tokens"] if self.graph else ["board", "flat"]
         if names != expected:
             raise ValueError(f"{config['main_model']} の入力 {names} が --model_type {model_type} と合わない（{expected}）")
-        outputs = self.session.get_outputs()
+        self._check_outputs(self.session.get_outputs())
+        self.wait_time = config.get("wait_time", 0.0)
+
+    def _check_outputs(self, outputs):
         if len(outputs) < 3:
-            raise ValueError(f"{config['main_model']} に2段目の交易の出力がない（交易なしのモデル？）")
+            raise ValueError(f"{self.config['main_model']} に2段目の交易の出力がない（交易なしか Flat のモデル？）")
         self.num_main = outputs[0].shape[-1]  # 374
         self.num_trade = outputs[-1].shape[-1]  # 360
-        self.wait_time = config.get("wait_time", 0.0)
+
+    def _run(self, board, flat):
+        if self.graph:
+            return self.session.run(None, {"tokens": board[np.newaxis].astype(np.float32)})
+        b = np.transpose(board[np.newaxis], (0, 3, 2, 1)).astype(np.float32)  # (w, h, c) -> (c, h, w)
+        return self.session.run(None, {"board": b, "flat": flat[np.newaxis].astype(np.float32)})
 
     def flat_log_probs(self, board, flat, normal_mask, trade_mask):
         """[1, 733] の対数確率（合法でない手は −1e9）"""
         from pycatan.train.two_stage import two_stage_log_probs_np
-        if self.graph:
-            out = self.session.run(None, {"tokens": board[np.newaxis].astype(np.float32)})
-        else:
-            b = np.transpose(board[np.newaxis], (0, 3, 2, 1)).astype(np.float32)  # (w, h, c) -> (c, h, w)
-            out = self.session.run(None, {"board": b, "flat": flat[np.newaxis].astype(np.float32)})
+        out = self._run(board, flat)
         main, trade = out[0], out[-1]
         assert main.shape[-1] == normal_mask.shape[0] and trade.shape[-1] == trade_mask.shape[0], (
             main.shape, trade.shape, normal_mask.shape, trade_mask.shape)
@@ -139,6 +143,29 @@ class TwoStageTradeAgent:
         if self.wait_time > 0:
             time.sleep(self.wait_time)
         return int(np.argmax(self.flat_log_probs(board, flat, normal_mask, trade_mask), axis=1)[0])
+
+
+class FlatTradeAgent(TwoStageTradeAgent):
+    """交易も通常の手と1つに並べて選ぶモデル（GT＋Flat、論文の Flat PPO と同じ形）。docs/trade_two_stage.md。
+
+    ONNX の1つ目の出力が平らな行動のロジット（4人戦で 733＝通常の手 373 ＋ 交易 360）。番号の並びと手の選び方
+    （合法手のうち確率が一番高い手）は TwoStageTradeAgent と同じ。
+    """
+
+    def _check_outputs(self, outputs):
+        expected = self.config["action_dim"] - 1 + self.config["trade_action_dim"]  # 「提案する」の1枠を除く
+        if outputs[0].shape[-1] != expected:
+            raise ValueError(f"{self.config['main_model']} は交易を平らに並べたモデルではない"
+                             f"（ロジットが {outputs[0].shape[-1]}、必要なのは {expected}）")
+
+    def flat_log_probs(self, board, flat, normal_mask, trade_mask):
+        logits = self._run(board, flat)[0].astype(np.float64)
+        mask = np.concatenate([normal_mask[:-1], trade_mask]).astype(bool)[np.newaxis]
+        assert logits.shape == mask.shape, (logits.shape, mask.shape)
+        x = np.where(mask, logits, -1e9)
+        x = x - x.max(axis=1, keepdims=True)
+        x = x - np.log(np.exp(x).sum(axis=1, keepdims=True))
+        return np.where(mask, x, -1e9).astype(np.float32)
 
 
 class WithTradeAgent(BaseAgent): # 一手読みで取引を行うエージェント

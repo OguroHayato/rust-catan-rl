@@ -8,7 +8,7 @@
 - Xdim-B（--simple_ppo --trade_head two_stage）：main_model.onnx だけ（aux が2段目の交易のロジット 360。
   交易のモデルは学習していないので書き出さない。docs/trade_two_stage.md）
 - GT：main_model.onnx（入力 tokens、出力 logits と win_probs か value。pycatan.train.gt_model.export_onnx）。
-  GT-B（交易あり）は3つ目の出力 trade_logits も出す
+  GT-B（交易あり）は3つ目の出力 trade_logits も出す。GT＋Flat は交易も logits に並ぶ（733）
 - export_info.json：元の実験、チェックポイント、学習の回数、git のコミット
 
 モデルの設定は実験の args.json から読む（--model_type、--gt_size、--gt_value など）。書き出したあと、
