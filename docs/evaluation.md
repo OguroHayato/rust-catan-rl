@@ -49,6 +49,18 @@ for game in read_message_log("results/messages_gtb_2000_w0.jsonl.zst"):
         ...
 ```
 
+### 2-2. 交易の集計
+
+`--save_messages` の記録から、提案・受諾・相手が払えたか・交易のあとの建設を集計する。Mac の CPU で、2,000局あたり数秒。
+
+```bash
+python script/analyze_trades.py --dir results --id gtb_2000 --out results/trades_gtb_2000.json
+python script/summarize_trades.py GT-B=results/trades_gtb_2000.json HTA=results/trades_hta_trade_2000.json
+```
+
+- 相手の手札は、公開情報だけから「ありうる手札の集合」として追う。「確実に払えない」は、その候補のどれにも求める資源がないこと
+- 検算を毎回表示する：サーバーが知らせる枚数とのずれ（`count_mismatch`）、自分の手札とのずれ（`own_hand_mismatch`）、結果の JSON の提案・受諾の数との一致
+
 ## 3. 自己対戦の記録（振る舞いの分析）
 
 `docs/selfplay_records.md`。
