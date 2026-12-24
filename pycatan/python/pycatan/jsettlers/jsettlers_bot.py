@@ -14,6 +14,7 @@ import time
 import json
 
 from .jsettler_utils import write_java_utf, read_java_utf, parse_message, parse_board_layout_1084
+from .message_log import MessageLog
 
 
 class JSettlersBot:
@@ -21,7 +22,8 @@ class JSettlersBot:
     JSettlersサーバーに接続するPythonボット
     """
     
-    def __init__(self, host: str, port: int, nickname: str, cookie: str, agent, device=None, create=False):
+    def __init__(self, host: str, port: int, nickname: str, cookie: str, agent, device=None, create=False,
+                 message_log=None):
         """
         Args:
             host: JSettlersサーバーのホスト
@@ -29,6 +31,7 @@ class JSettlersBot:
             nickname: ボットの名前
             cookie: サーバーのセキュリティクッキー
             agent: PyTorchエージェント（predict_action メソッドを持つ）
+            message_log: 送受信したメッセージを残すファイル（.jsonl.zst、message_log.py）。None なら残さない
         """
         self.host = host
         self.port = port
@@ -43,14 +46,27 @@ class JSettlersBot:
         self.game_started = False
         self.device = device if device is not None else torch.device("cpu")
         self.is_creator = create
+        self.message_log = MessageLog(message_log)
+
+    def _recv(self) -> str:
+        """サーバーからメッセージを1つ受け取る（受信はすべてここを通す）"""
+        message = read_java_utf(self.sock)
+        self.message_log.add("<", message)
+        return message
+
+    def _send(self, message: str):
+        """サーバーにメッセージを1つ送る（送信はすべてここを通す）"""
+        self.message_log.add(">", message)
+        write_java_utf(self.sock, message)
     
     def create_game(self, game_name):
         print(f"🛠️ Creating new game: {game_name}")
+        self.message_log.start(game_name, self.nickname, getattr(self, "requested_seat_num", 0))
         
         # 存在しない名前で 1013 を送ると、サーバーが新規作成してくれる
         # 形式: 1013 | ニックネーム | - | - | ゲーム名
         msg = f"1013|{self.nickname},-,-,{game_name}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
         
         # current_game をセットしておく（サーバーからの承認待ち）
@@ -61,7 +77,7 @@ class JSettlersBot:
         print(f"🔄 Resetting game: {game_name}")
         # 1073|GAME_NAME (RESETBOARDREQUEST)
         msg = f"1073|{game_name}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
 
         
@@ -78,12 +94,12 @@ class JSettlersBot:
         
         # VERSIONメッセージを送信
         version_msg = "9998|2700,2.7.00,JM20251205,;6pl;sb;,en_US"
-        write_java_utf(self.sock, version_msg)
+        self._send(version_msg)
         # print(f"→ {version_msg}")
         
         # IMAROBOTメッセージを送信
         robot_msg = f"1022|{self.nickname},{self.cookie},python.bot.PyTorchAgent"
-        write_java_utf(self.sock, robot_msg)
+        self._send(robot_msg)
         # print(f"→ {robot_msg}")
         # print("✓ Authenticated")
         
@@ -111,7 +127,7 @@ class JSettlersBot:
         
             while True:
                 # メッセージを受信
-                message = read_java_utf(self.sock)
+                message = self._recv()
                 print(f"← {message}")
                 
                 # メッセージを処理
@@ -129,6 +145,7 @@ class JSettlersBot:
             traceback.print_exc()
         finally:
             # このあたりでcreatorに勝敗報告とかを送らせる
+            self.message_log.finish(finished=False)
             if self.sock:
                 self.sock.close()
 
@@ -152,7 +169,7 @@ class JSettlersBot:
                 
                 for r in readable:
                     if r is self.sock:
-                        message = read_java_utf(self.sock)
+                        message = self._recv()
                         if not message:
                             print("❌ Server disconnected")
                             return
@@ -173,6 +190,7 @@ class JSettlersBot:
         except KeyboardInterrupt:
             print("\n👋 Shutting down...")
         finally:
+            self.message_log.finish(finished=False)
             if self.sock:
                 self.sock.close()
 
@@ -184,6 +202,7 @@ class JSettlersBot:
 
         if cmd in ["JOIN", "CREATE"]:
             print(f"♻️ Reconnecting for new game command: {cmd}")
+            self.message_log.finish(finished=False)  # 時間切れなどで終わっていない局。再接続のやりとりは混ぜない
             if self.sock:
                 try:
                     self.sock.close()
@@ -233,7 +252,7 @@ class JSettlersBot:
             # TEXT = *ADDBOT TYPE SEAT
             text = f"*ADDBOT {bot_type} {seat}"
             msg = f"1010|{game_name}\x00-\x00{text}"
-            write_java_utf(self.sock, msg)
+            self._send(msg)
             print(f"→ {msg}")
 
         elif cmd == "CREATE":
@@ -443,7 +462,7 @@ class JSettlersBot:
         elif msg_type == "1038": # trade終わり, 1038 → 1042の場合はアクションをとる必要がある
             self.game_state.update_phase(20) # main turnに戻す
             # 次のメッセージを受け取って, 1042かつ自分のターンならmake_decisionを呼ぶ, 1042以外は普通にhandle_messageで処理
-            message = read_java_utf(self.sock)
+            message = self._recv()
             print(f"← {message}")
             parsed = parse_message(message)
             msg_type = parsed["type"]
@@ -543,11 +562,13 @@ class JSettlersBot:
                     for i, score in enumerate(scores):
                         if score >= 10:
                             print(f"🏆 WINNER DETECTED: Player {i} with {score} points")
+                            # 次の行を読んだ親のプロセスは、最後の局ならこのボットをすぐ止めるので、その前に書き終える
+                            self.message_log.finish()
                             print(f"RESULT: WINNER {i}") # Machine readable
                             # ここでLEAVEGAME(1011)を送信
                             if self.current_game:
                                 msg = f"1011|{self.current_game}"
-                                write_java_utf(self.sock, msg)
+                                self._send(msg)
                                 print(f"→ {msg} (LEAVEGAME)")
                             return True # Signal game over
                 except ValueError:
@@ -612,8 +633,9 @@ class JSettlersBot:
     def join_game(self, game_name: str):
         """ゲームに参加"""
         print(f"📥 Joining game: {game_name}")
+        self.message_log.start(game_name, self.nickname, getattr(self, "requested_seat_num", 0))
         join_msg = f"1013|{self.nickname},-,-,{game_name}"
-        write_java_utf(self.sock, join_msg)
+        self._send(join_msg)
         print(f"→ {join_msg}")
     
     def sit_down(self, game_name: str):
@@ -623,14 +645,14 @@ class JSettlersBot:
         
         msg = f"1012|{game_name},-,{seat},true"
         
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
 
     def start_game(self):
         """ゲームを開始する (1018)"""
         # 1018|gameName,0
         msg = f"1018|{self.current_game},0"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
     
     def is_my_turn(self) -> bool:
@@ -715,33 +737,33 @@ class JSettlersBot:
     def roll_dice(self):
         """サイコロを振る"""
         msg = f"1031|{self.current_game}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
     
     def end_turn(self):
         """ターンを終了"""
         msg = f"1032|{self.current_game}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg} (ending turn)")
     
     def move_thief(self, hex_coord: int, victim_player: int):
         """盗賊を移動"""
         msg = f"1034|{self.current_game},{self.player_id},{hex_coord}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
         self.victim_player = victim_player  # 次に盗む相手を保存しておく
 
     def choose_victim(self):
         """盗む相手を選ぶ"""
         msg = f"1035|{self.current_game},{self.victim_player}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg} (choosing victim)")
             
     
     def build_road(self, coord: int):
         """道を建設"""
         msg = f"1009|{self.current_game},{self.player_id},0,{coord}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
         self.game_state.set_development_played() # もし道建設カードによるものなら, phaseを変える
 
@@ -749,13 +771,13 @@ class JSettlersBot:
     def build_settlement(self, coord: int):
         """集落を建設"""
         msg = f"1009|{self.current_game},{self.player_id},1,{coord}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
     
     def build_city(self, coord: int):
         """都市を建設"""
         msg = f"1009|{self.current_game},{self.player_id},2,{coord}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
     
     def trade_bank(self, offer_res, request_res):
@@ -763,7 +785,7 @@ class JSettlersBot:
         offer_str = f"{offer_res[0]},{offer_res[1]},{offer_res[2]},{offer_res[3]},{offer_res[4]}"
         request_str = f"{request_res[0]},{request_res[1]},{request_res[2]},{request_res[3]},{request_res[4]}"
         msg = f"1040|{self.current_game},{offer_str},{request_str}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
 
         rate = sum(offer_res)
@@ -773,16 +795,16 @@ class JSettlersBot:
         """発展カードを購入"""
         """購入リクエストを送る"""
         msg = f"1045|{self.current_game}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
     
     def development_knight(self):
         """騎士カードを使用"""
         msg = f"1049|{self.current_game},9"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
         while True:
-            message = read_java_utf(self.sock)
+            message = self._recv()
             print(f"← {message}")
             parsed = parse_message(message)
             msg_type = parsed["type"]
@@ -795,10 +817,10 @@ class JSettlersBot:
     def development_road(self):
         """道建設カードを使用"""
         msg = f"1049|{self.current_game},1"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
         while True:
-            message = read_java_utf(self.sock)
+            message = self._recv()
             print(f"← {message}")
             parsed = parse_message(message)
             msg_type = parsed["type"]
@@ -812,11 +834,11 @@ class JSettlersBot:
     def development_year_of_plenty(self, res_type1, res_type2):
         """豊穣の年カードを使用"""
         msg = f"1049|{self.current_game},2"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
         """GAMESTATEを受け取る"""
         while True:
-            message = read_java_utf(self.sock)
+            message = self._recv()
             print(f"← {message}")
             parsed = parse_message(message)
             msg_type = parsed["type"]
@@ -834,17 +856,17 @@ class JSettlersBot:
         res_list[res_type2 - 1] += 1
         res_str = f"{res_list[0]},{res_list[1]},{res_list[2]},{res_list[3]},{res_list[4]}"
         msg = f"1052|{self.current_game},{res_str}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
 
     def development_monopoly(self, res_type):
         """独占カードを使用"""
         msg = f"1049|{self.current_game},3"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
         """GAMESTATEを受け取る"""
         while True:
-            message = read_java_utf(self.sock)
+            message = self._recv()
             print(f"← {message}")
             parsed = parse_message(message)
             msg_type = parsed["type"]
@@ -858,7 +880,7 @@ class JSettlersBot:
         
         """次に, 資源指定を送る"""
         msg = f"1053|{self.current_game},{res_type}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
     
     def discard_cards(self, resources):
@@ -866,7 +888,7 @@ class JSettlersBot:
         # DISCARD -> 1033
         res_str = f"{resources[0]},{resources[1]},{resources[2]},{resources[3]},{resources[4]},0"
         msg = f"1033|{self.current_game},{res_str}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
         print(f"   Discarding: {resources}")
 
@@ -901,7 +923,7 @@ class JSettlersBot:
         to_str = ",".join(to_flags)
         
         msg = f"1041|{self.current_game},{my_num},{to_str},{offer_str},{request_str}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
 
         # 手札情報の取得と安全な変換
@@ -923,7 +945,7 @@ class JSettlersBot:
 
         """返事が来るまで待つ"""
         while True:
-            message = read_java_utf(self.sock)
+            message = self._recv()
             print(f"← {message}")
             parsed = parse_message(message)
             msg_type = parsed["type"]
@@ -964,7 +986,7 @@ class JSettlersBot:
         self._log_trade({"type": "RECEIVE_RESPONSE", "action": "ACCEPT"})
         # ACCEPTOFFER -> 1036
         msg = f"1039|{self.current_game},{self.player_id},{proposer}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
     
     def decline_trade(self):
@@ -972,7 +994,7 @@ class JSettlersBot:
         self._log_trade({"type": "RECEIVE_RESPONSE", "action": "DECLINE"})
         # REJECTOFFER -> 1037
         msg = f"1037|{self.current_game},{self.player_id}"
-        write_java_utf(self.sock, msg)
+        self._send(msg)
         print(f"→ {msg}")
     
     # def handle_choose_player(self, params: dict):
@@ -996,5 +1018,5 @@ class JSettlersBot:
     #     """プレイヤーを選択"""
     #     # CHOOSEPLAYER -> 1035
     #     msg = f"1035|game={self.current_game}|choice={player_number}"
-    #     write_java_utf(self.sock, msg)
+    #     self._send(msg)
         # print(f"→ {msg}")

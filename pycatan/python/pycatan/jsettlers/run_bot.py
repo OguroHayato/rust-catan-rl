@@ -25,6 +25,9 @@ def run_bot():
     parser.add_argument('--seat', type=int, default=0, help='Seat number to request (0-3)')
     parser.add_argument('--wait_time', type=float, default=0.0, help='Seconds to wait before selecting an action (for better GUI visibility)')
 
+    parser.add_argument('--message_log', default=None,
+                        help='送受信したメッセージを1局ごとに残すファイル（.jsonl.zst、message_log.py）。指定しなければ残さない')
+
     args = parser.parse_args()
     device = "cpu"
     fmt = PyObservationFormat()
@@ -55,7 +58,8 @@ def run_bot():
     else:
         agent = NoTradeAgent(config, device)
 
-    bot = JSettlersBot(args.host, args.port, args.nickname, args.cookie, agent, device=device, create=args.create)
+    bot = JSettlersBot(args.host, args.port, args.nickname, args.cookie, agent, device=device, create=args.create,
+                       message_log=args.message_log)
     
     bot.connect()
     bot.authenticate() 

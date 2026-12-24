@@ -28,7 +28,26 @@ python script/run_parallel_experiment.py --workers 4 --games 100 --cpu --id gt -
 - GT（`--model_type gt`、`GTNoTradeAgent`）：JSettlers の局面を、学習のときと同じトークンの行列にして渡す（`PyTricellState.to_observation(graph=True)`、中身は `graph_observation.rs` の `generate_tokens`）。交易の提案はせず、SmartBot からの提案は必ず断る。銀行・港との交易は使う
 - 結果は `results/results_<id>_all.json`。1局ごとに、席、勝者、得点、交易の記録、`model_type`、`decision_errors`
   - `decision_errors`：自分のボットが手を決められず、代わりにターンを終えた回数。**0 でなければ観測やモデルに問題がある**（負けても普通の対局に見えるので、必ず確かめる）
+- `--save_messages` を付けると、対局のメッセージを全部残す（2-1）
 - ポートは `--start_port`（既定 8880）から。Mac では 8890 を別のプロセスが使っているので、8950 番台などにする
+
+### 2-1. 対局のメッセージを全部残す（`--save_messages`）
+
+`results_<id>_all.json` には、勝敗と自分の交易しか残らない。`--save_messages` を付けると、自分のボットがサーバーと送受信したメッセージを、届いた順に全部残す。ターン、サイコロ、配置、建設、盗賊、開発カード、相手どうしの交易が入る。付けなければ何も残さず、動きは変わらない。
+
+- 出力は `results/messages_<id>_w<ワーカーの番号>.jsonl.zst`（ワーカーごと。まとめない）。1局が1行で、中身の説明は `pycatan/jsettlers/message_log.py` の先頭。1局あたり約6 KB（2,000局で約12 MB）
+- 結果との対応は、`results_<id>_all.json` の `message_log`（ファイル名）と `game_name` の組で取る。`game_name` だけだと、同時に走る別のワーカーの対局と重なる
+- 見えるのは自分の席に届く情報だけ。相手が引いた開発カードの種類や、相手どうしの盗賊で動いた資源の種類は入らない
+- 記録を同じモデルのボットに読ませると、同じ対局を再現できる（そのときの観測や、方策・価値の値を後から計算できる）。例外は捨て札：モデルが選ぶのは残すカードまでで、残りから何を捨てるかは Rust の乱数で決まる（`jsettler_state.rs`）。実際に捨てた札は記録に残っている
+- 時間切れの局は `finished` が `false`。ワーカーの最後の局が時間切れだったときだけは、書く前にボットが止まるので残らない
+
+```python
+from pycatan.jsettlers.message_log import read_message_log
+
+for game in read_message_log("results/messages_gtb_2000_w0.jsonl.zst"):
+    for ms, direction, message in game["messages"]:  # direction は "<"（受信）か ">"（送信）
+        ...
+```
 
 ## 3. 自己対戦の記録（振る舞いの分析）
 

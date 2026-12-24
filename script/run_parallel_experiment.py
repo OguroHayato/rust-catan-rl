@@ -40,6 +40,8 @@ def run_worker(worker_id, port, args, gpu_id=None):
     cmd.extend(["--model_type", args.model_type])
     if args.is_fast:
         cmd.append("--is_fast")
+    if args.save_messages:
+        cmd.append("--save_messages")
         
     # 環境変数の設定
     env = os.environ.copy()
@@ -68,6 +70,8 @@ def main():
     parser.add_argument('--two_stage', action='store_true', help='交易を PPO の手として2段で選ぶモデル（Xdim-B・GT-B）。--trade と一緒に使う')
     parser.add_argument('--is_fast', action='store_true', help='Use fast bots')
     parser.add_argument('--result_dir', default='results', help='Result directory')
+    parser.add_argument('--save_messages', action='store_true',
+                        help='対局のメッセージを全部、<result_dir>/messages_<id>_w<番号>.jsonl.zst に残す')
     
     args = parser.parse_args()
     

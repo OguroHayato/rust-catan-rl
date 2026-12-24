@@ -23,6 +23,8 @@ def main():
     parser.add_argument('--is_fast', action='store_true', help='Use fast Java bots instead of smart ones')
     parser.add_argument('--result_dir', default='results', help='Directory to save result logs')
     parser.add_argument('--port', type=int, default=8880, help='Port number of JSettlers server')
+    parser.add_argument('--save_messages', action='store_true',
+                        help='対局のメッセージを全部、<result_dir>/messages_<id>.jsonl.zst に残す（pycatan/jsettlers/message_log.py）')
     args = parser.parse_args()
     
     global PORT
@@ -36,6 +38,7 @@ def main():
     # 出力ファイル名: results_<experiment_id>.jsonl
     os.makedirs(args.result_dir, exist_ok=True)
     log_file = os.path.join(args.result_dir, f"results_{experiment_id}.jsonl")
+    message_log = os.path.join(args.result_dir, f"messages_{experiment_id}.jsonl.zst") if args.save_messages else None
     
     # 既存ファイルチェック
     if os.path.exists(log_file):
@@ -80,6 +83,8 @@ def main():
     if args.two_stage:
         cmd_mybot.append("--two_stage")
     cmd_mybot.extend(["--model_type", args.model_type])
+    if message_log:
+        cmd_mybot.extend(["--message_log", message_log])
         
     # stdin=PIPE, stdout=PIPE で起動
     mybot_proc = subprocess.Popen(
@@ -212,6 +217,10 @@ def main():
                     "trade_logs": [],
                     "bank_trades": [0, 0, 0] # [1:4, 1:3, 1:2]
                 }
+
+                if message_log:
+                    # game_name は同時に走る別のワーカーと重なるので、このファイル名と game_name の組で記録と対応させる
+                    match_result["message_log"] = os.path.basename(message_log)
 
                 start_time = time.time()
                 while True:
