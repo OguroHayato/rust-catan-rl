@@ -81,7 +81,7 @@ def node_resources(layout):
     """頂点の番号 → 周りのタイルから1つずつもらう資源（最初の配置の2つ目の開拓地でもらう分。通知は来ない）"""
     out = collections.defaultdict(lambda: [0] * 5)
     for hex_id, kind in zip(HEX_IDS, layout):
-        if 1 <= kind <= 5:  # 6 は砂漠、それ以外は海と港
+        if 1 <= kind <= 5:  # メッセージでは 0 が砂漠、6 が海、7 以上が港
             for d in HEX_TO_NODES:
                 out[hex_id + d][kind - 1] += 1
     return out

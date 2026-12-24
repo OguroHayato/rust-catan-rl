@@ -61,6 +61,17 @@ python script/summarize_trades.py GT-B=results/trades_gtb_2000.json HTA=results/
 - 相手の手札は、公開情報だけから「ありうる手札の集合」として追う。「確実に払えない」は、その候補のどれにも求める資源がないこと
 - 検算を毎回表示する：サーバーが知らせる枚数とのずれ（`count_mismatch`）、自分の手札とのずれ（`own_hand_mismatch`）、結果の JSON の提案・受諾の数との一致
 
+### 2-3. 対局の全体の統計
+
+同じ記録から、得点の内訳・最初の配置・建設の時期・資源の出入りをモデルごとに並べる。`--compare A,B` は、自分の得点と一番上の相手の得点が同じ局面どうしで A と B を比べる（先行した分を除いて、そこから勝ち切れるかを見る）。5モデル・1万局で約10秒。
+
+```bash
+python script/analyze_games.py --dir results GT=gt_tanh_2000 GT-B=gtb_2000 --compare GT-B,GT
+```
+
+- 検算を毎回表示する：サイコロの収入、手札の枚数、最終得点の内訳、勝利点カード（意味はスクリプトの先頭）
+- ± は対局の揺れだけ。学習ごとのばらつきは入っていない
+
 ## 3. 自己対戦の記録（振る舞いの分析）
 
 `docs/selfplay_records.md`。
