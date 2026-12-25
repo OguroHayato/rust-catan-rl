@@ -70,3 +70,43 @@ def flat_policy_logits(config, logits, trade_logits, flat_mask):
     if config.get("trade_head", "flat") != "two_stage":
         return logits
     return two_stage_log_probs(logits, trade_logits, flat_mask)
+
+
+def logits_l2(config, logits, trade_logits):
+    """ロジットの L2 の罰を（通常の手, 交易の提案）に分けて返す。どちらも和の平均で、係数はまだかけない。
+
+    logits はモデルの生の出力（flat_policy_logits で合成する前）。
+    - two_stage：logits（374）と trade_logits（360）を分ける。交易の側は --trade_L2_coef（既定 0）をかける。
+      交易は 180 通りほどの中から1つを選ぶので、1つのロジットに届く学習の信号は小さい。通常の手と同じ
+      係数の罰を毎回かけると 0 付近に押さえられ、提案がほぼでたらめのままになった（2026-12-26、docs/trade_two_stage.md）
+    - flat：--trade_L2_coef を指定したときだけ分ける。指定しなければ従来どおり 733 通りにまとめてかける
+    - HTA・交易なし：従来どおり（交易の頭には元から罰がかからない）
+    """
+    coef = config.get("trade_L2_coef")
+    if config.get("trade_head", "flat") == "two_stage":
+        normal, trade = logits, trade_logits.float()
+    elif config.get("simple_ppo") and coef is not None:
+        n = config["num_trade_actions"]
+        normal, trade = logits[:, :-n], logits[:, -n:]
+    else:
+        return (logits ** 2).sum(dim=-1).mean(), logits.new_zeros(())
+    return (normal ** 2).sum(dim=-1).mean(), (trade ** 2).sum(dim=-1).mean()
+
+
+@torch.no_grad()
+def trade_spread(log_probs, flat_mask, num_trade_actions):
+    """交易の提案が、どれだけでたらめに近いか。(散らばり, 1位の確率, でたらめなときの1位の確率) の平均。
+
+    log_probs [B, M+T]：平らな行動の対数確率。提案の中での確率に直して、エントロピー ÷ log(合法な提案の数) を取る。
+    1.0 なら完全にでたらめ。合法な提案が2通り以上ある行だけを使い、なければ None。
+    """
+    mask = flat_mask[:, -num_trade_actions:].bool()
+    count = mask.sum(dim=1)
+    rows = count >= 2
+    if not rows.any():
+        return None
+    mask, count = mask[rows], count[rows].float()
+    lp = F.log_softmax(log_probs[rows][:, -num_trade_actions:].float().masked_fill(~mask, MIN_VAL), dim=-1)
+    p = lp.exp()
+    entropy = -(p * lp).masked_fill(~mask, 0.0).sum(dim=-1)
+    return (entropy / count.log()).mean().item(), p.max(dim=-1).values.mean().item(), (1.0 / count).mean().item()

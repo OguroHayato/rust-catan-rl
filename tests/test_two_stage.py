@@ -134,3 +134,34 @@ def test_xdim_b_output_shapes_and_composition():
     mask[:, M:M + 10] = True
     lp = two_stage.flat_policy_logits({"trade_head": "two_stage"}, main, trade, mask)
     assert torch.allclose(lp.exp().sum(dim=1), torch.ones(2), atol=1e-5)
+
+
+def test_logits_l2_leaves_trade_out_by_default():
+    main, trade, _ = random_case()
+    normal, extra = two_stage.logits_l2({"trade_head": "two_stage", "simple_ppo": True, "trade_L2_coef": 0.0}, main, trade)
+    assert torch.allclose(normal, (main ** 2).sum(-1).mean()) and torch.allclose(extra, (trade ** 2).sum(-1).mean())
+    # 係数を同じにすれば、2026-12-26 より前の GT-B・Xdim-B（734 個にまとめてかける）と同じ値になる
+    assert torch.allclose(normal + extra, (torch.cat([main, trade], dim=1) ** 2).sum(-1).mean())
+
+
+def test_logits_l2_flat_and_hta_unchanged_unless_asked():
+    flat = torch.randn(6, M + T)
+    whole = (flat ** 2).sum(-1).mean()
+    for config in ({"trade_head": "flat", "simple_ppo": True, "trade_L2_coef": None}, {"simple_ppo": False}, {}):
+        normal, extra = two_stage.logits_l2(config, flat, None)
+        assert torch.equal(normal, whole) and extra.item() == 0
+    normal, extra = two_stage.logits_l2({"trade_head": "flat", "simple_ppo": True, "trade_L2_coef": 0.0, "num_trade_actions": T}, flat, None)
+    assert torch.allclose(normal, (flat[:, :M] ** 2).sum(-1).mean()) and torch.allclose(extra, (flat[:, M:] ** 2).sum(-1).mean())
+
+
+def test_trade_spread():
+    main, trade, mask = random_case()
+    even = two_stage.trade_spread(two_stage.two_stage_log_probs(main, trade * 0, mask), mask, T)
+    assert even[0] == pytest.approx(1.0, abs=1e-5) and even[1] == pytest.approx(even[2], abs=1e-6)
+    peaked = trade.clone()
+    for b in range(3):
+        peaked[b, mask[b, M:].nonzero()[0, 0]] = 100.0
+    sharp = two_stage.trade_spread(two_stage.two_stage_log_probs(main, peaked, mask), mask, T)
+    assert sharp[0] < 1e-3 and sharp[1] == pytest.approx(1.0, abs=1e-5)
+    _, _, none = random_case(trade_legal_rows=())
+    assert two_stage.trade_spread(two_stage.two_stage_log_probs(main, trade, none), none, T) is None
