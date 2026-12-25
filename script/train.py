@@ -32,7 +32,7 @@ from typing import Tuple, List, Dict
 import pycatan  # main で pycatan.PyObservationFormat などを使う（本家では抜けていた）
 from pycatan import MultiVecEnvState
 from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_SimplePPO, CatanXDimModel_TwoStage, CatanXDimModel_OmitRPV, get_board_logits_mask, TradeDecisionHandler
-from pycatan.train.two_stage import flat_policy_logits, logits_l2, trade_spread
+from pycatan.train.two_stage import flat_policy_logits, logits_l2, policy_entropy, trade_spread
 from pycatan.train.gt_model import CatanGTPolicy
 from pycatan.utils import load_args, save_args 
 from pycatan.train.precision import Precision, PRECISIONS
@@ -1379,6 +1379,7 @@ class Learner:
             total_l2_loss = 0.0
             total_trade_distill_loss = 0.0
             total_trade_l2_loss = 0.0
+            total_trade_entropy = 0.0
             spread = None
             num_iterations = 0
             for epoch in range(self.config["ppo_epochs"]):
@@ -1437,8 +1438,8 @@ class Learner:
                         policy_loss = -torch.min(surrogate1, surrogate2).mean()
 
                         # entropy loss (optional)
-                        safe_entropy_term = -(probs_all * log_p_all) * b_masks.float()
-                        entropy = safe_entropy_term.sum(dim=-1).mean()
+                        # 提案の中身の分は係数を分ける（--trade_entropy_coef、2段の既定は 0＝HTA と同じ範囲）
+                        entropy, trade_entropy = policy_entropy(self.config, probs_all, log_p_all, b_masks)
                         entropy_loss = -entropy
 
                         # 提案がでたらめのままでないかの記録（各ステップの最初のミニバッチだけ）
@@ -1459,12 +1460,15 @@ class Learner:
                         total_loss = self.config["policy_coef"] * policy_loss + self.config["value_coef"] * value_loss + self.config["entropy_coef"] * entropy_loss + self.config["L2_coef"] * l2_loss + self.config["trade_distill_coef"] * loss_trade_distill
                         if self.config.get("trade_L2_coef"):
                             total_loss = total_loss + self.config["trade_L2_coef"] * trade_l2_loss
+                        if self.config.get("trade_entropy_coef"):
+                            total_loss = total_loss - self.config["trade_entropy_coef"] * trade_entropy
 
                         total_policy_loss += policy_loss.item()
                         total_value_loss += value_loss.item()
                         total_entropy_loss += entropy_loss.item()
                         total_l2_loss += l2_loss.item()
                         total_trade_l2_loss += trade_l2_loss.item()
+                        total_trade_entropy += trade_entropy.item()
                         total_trade_distill_loss += (loss_trade_distill.item() if isinstance(loss_trade_distill, torch.Tensor) else 0.0)
 
                         acc_total_loss += total_loss.item()
@@ -1496,6 +1500,7 @@ class Learner:
             self.writer.add_scalar("Loss/TradeDistill", avg_trade_distill_loss, self.steps)
             if self.config["simple_ppo"]:
                 self.writer.add_scalar("Loss/TradeL2", total_trade_l2_loss / max(1, num_iterations), self.steps)
+                self.writer.add_scalar("Loss/TradeEntropy", total_trade_entropy / max(1, num_iterations), self.steps)
             if spread is not None:
                 # 1.0 なら提案は完全にでたらめ。学習が進んでも 1.0 のままなら、何を提案するかを学べていない
                 self.writer.add_scalar("Trade/ProposalSpread", spread[0], self.steps)
@@ -1580,6 +1585,9 @@ if __name__ == "__main__":
     parser.add_argument("--file_write_interval", type=int, default=2000, help="Actorファイル書き込み頻度(棋譜数)")
     parser.add_argument("--entropy_coef", type=float, default=0.01, help="エントロピー正則化係数")
     parser.add_argument("--L2_coef", type=float, default=1e-4, help="L2正則化係数")
+    parser.add_argument("--trade_entropy_coef", type=float, default=None,
+                        help="交易の提案の中身にかけるエントロピーの係数（--simple_ppo だけ）。既定は two_stage なら 0（かけない。HTA と同じ）、"
+                             "flat なら従来どおり --entropy_coef。2026-12-26 より前の GT-B・Xdim-B は 0.01 と同じ")
     parser.add_argument("--trade_L2_coef", type=float, default=None,
                         help="交易の提案のロジットにかける L2 の係数（--simple_ppo だけ）。既定は two_stage なら 0（かけない）、"
                              "flat なら従来どおり --L2_coef。2026-12-26 より前の GT-B・Xdim-B は 1e-4 と同じ")
@@ -1664,8 +1672,12 @@ if __name__ == "__main__":
         parser.error("--trade_head two_stage は --simple_ppo と一緒に使い、--trade_deactivated・--omit_rpv とは使えない")
     if args.trade_L2_coef is not None and not args.simple_ppo:
         parser.error("--trade_L2_coef は --simple_ppo と一緒に使う（HTA の交易の頭には、元から L2 の罰がかからない）")
+    if args.trade_entropy_coef is not None and not args.simple_ppo:
+        parser.error("--trade_entropy_coef は --simple_ppo と一緒に使う（HTA の交易の頭には、元からエントロピーがかからない）")
     if args.trade_head == "two_stage" and args.trade_L2_coef is None:
         args.trade_L2_coef = 0.0
+    if args.trade_head == "two_stage" and args.trade_entropy_coef is None:
+        args.trade_entropy_coef = 0.0
     if args.simple_ppo:
         args.policy_model_class = "CatanXDimModel_SimplePPO"
         args.num_trade_actions = args.trade_action_dim  # 平らな行動の末尾にある交易の数（4人戦で 360）

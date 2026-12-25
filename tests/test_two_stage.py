@@ -154,6 +154,47 @@ def test_logits_l2_flat_and_hta_unchanged_unless_asked():
     assert torch.allclose(normal, (flat[:, :M] ** 2).sum(-1).mean()) and torch.allclose(extra, (flat[:, M:] ** 2).sum(-1).mean())
 
 
+def test_logits_l2_without_setting_matches_runs_before_20261226():
+    main, trade, _ = random_case()
+    whole, extra = two_stage.logits_l2({"trade_head": "two_stage", "simple_ppo": True}, main, trade)
+    assert torch.allclose(whole, (torch.cat([main, trade], dim=1) ** 2).sum(-1).mean()) and extra.item() == 0
+
+
+def stage1_entropy(main, mask):
+    """HTA と同じ範囲（通常の手 373 ＋「提案する」）のエントロピーを、1段目のロジットから直接計算したもの"""
+    stage1 = torch.cat([mask[:, :M], mask[:, M:].any(dim=1, keepdim=True)], dim=1)
+    lp = torch.log_softmax(main.masked_fill(~stage1, -1e9), dim=-1)
+    return -(lp.exp() * lp * stage1).sum(-1).mean()
+
+
+def test_policy_entropy_two_stage_covers_only_stage1():
+    config = {"trade_head": "two_stage", "simple_ppo": True, "trade_entropy_coef": 0.0, "num_trade_actions": T}
+    main, trade, mask = random_case()  # 交易が合法な行と、1つもない行の両方を含む
+    main.requires_grad_(), trade.requires_grad_()
+    lp = two_stage.two_stage_log_probs(main, trade, mask)
+    choose, content = two_stage.policy_entropy(config, lp.exp(), lp, mask)
+    direct = stage1_entropy(main, mask)
+    assert torch.allclose(choose, direct, atol=1e-5) and content.item() > 0
+    # 勾配も同じ：提案の中身（2段目）は押されず、「提案する」への余分な後押しもない
+    g_main, g_trade = torch.autograd.grad(choose, (main, trade))
+    g_direct, = torch.autograd.grad(direct, main)
+    assert torch.allclose(g_main, g_direct, atol=1e-5) and torch.isfinite(g_main).all()
+    assert g_trade.abs().max() < 1e-6
+
+
+def test_policy_entropy_default_is_unchanged():
+    main, trade, mask = random_case()
+    lp = two_stage.two_stage_log_probs(main, trade, mask)
+    probs = torch.softmax(lp, dim=-1)
+    before = (-(probs * lp) * mask.float()).sum(dim=-1).mean()  # 2026-12-26 より前の train.py の式
+    for config in ({}, {"simple_ppo": False}, {"trade_head": "flat", "simple_ppo": True, "trade_entropy_coef": None}):
+        whole, extra = two_stage.policy_entropy(config, probs, lp, mask)
+        assert torch.equal(whole, before) and extra.item() == 0
+    # 係数を同じにすれば、前の GT-B・Xdim-B と同じ値になる
+    config = {"trade_head": "two_stage", "simple_ppo": True, "trade_entropy_coef": 0.01, "num_trade_actions": T}
+    assert torch.allclose(sum(two_stage.policy_entropy(config, probs, lp, mask)), before)
+
+
 def test_trade_spread():
     main, trade, mask = random_case()
     even = two_stage.trade_spread(two_stage.two_stage_log_probs(main, trade * 0, mask), mask, T)

@@ -77,6 +77,7 @@ def logits_l2(config, logits, trade_logits):
 
     logits はモデルの生の出力（flat_policy_logits で合成する前）。
     - two_stage：logits（374）と trade_logits（360）を分ける。交易の側は --trade_L2_coef（既定 0）をかける。
+      係数の設定がない（2026-12-26 より前に始めた学習の再開）ときは、当時と同じく 734 個にまとめて --L2_coef をかける
       交易は 180 通りほどの中から1つを選ぶので、1つのロジットに届く学習の信号は小さい。通常の手と同じ
       係数の罰を毎回かけると 0 付近に押さえられ、提案がほぼでたらめのままになった（2026-12-26、docs/trade_two_stage.md）
     - flat：--trade_L2_coef を指定したときだけ分ける。指定しなければ従来どおり 733 通りにまとめてかける
@@ -85,12 +86,35 @@ def logits_l2(config, logits, trade_logits):
     coef = config.get("trade_L2_coef")
     if config.get("trade_head", "flat") == "two_stage":
         normal, trade = logits, trade_logits.float()
+        if coef is None:
+            return (normal ** 2).sum(dim=-1).mean() + (trade ** 2).sum(dim=-1).mean(), logits.new_zeros(())
     elif config.get("simple_ppo") and coef is not None:
         n = config["num_trade_actions"]
         normal, trade = logits[:, :-n], logits[:, -n:]
     else:
         return (logits ** 2).sum(dim=-1).mean(), logits.new_zeros(())
     return (normal ** 2).sum(dim=-1).mean(), (trade ** 2).sum(dim=-1).mean()
+
+
+def policy_entropy(config, probs, log_probs, flat_mask):
+    """方策のエントロピーを（手を選ぶ分, 提案の中身の分）に分けて返す。どちらもバッチの平均で、係数はまだかけない。
+
+    probs・log_probs [B, A]：平らな行動の確率と対数確率（マスク済み）。足すと、行動全体のエントロピーになる：
+      全体 = 「通常の手 ＋ 提案する」のエントロピー ＋ 提案する確率 × 提案の中身のエントロピー
+    - --trade_entropy_coef があるとき（two_stage の既定は 0）：2つに分ける。1つ目の範囲は HTA と同じ 374 通り。
+      2つ目にも --entropy_coef をかけると、提案の中身がぼやけるうえ、「提案する」を選ぶだけで得になる
+      （0.01 × log 180 ＝ アドバンテージ 0.05 相当。2026-12-26、docs/trade_two_stage.md）
+    - ないとき（HTA・交易なし・flat の既定）：従来どおり、全体を1つ目に入れる
+    """
+    mask = flat_mask.float()
+    total = (-(probs * log_probs) * mask).sum(dim=-1)
+    if config.get("trade_entropy_coef") is None:
+        return total.mean(), total.new_zeros(())
+    n = config["num_trade_actions"]
+    normal = (-(probs[:, :-n] * log_probs[:, :-n]) * mask[:, :-n]).sum(dim=-1)
+    lp_propose = torch.logsumexp(log_probs[:, -n:], dim=-1)  # 合法な交易がなければ約 −1e9 で、確率は 0
+    choose = normal - lp_propose.exp() * lp_propose
+    return choose.mean(), (total - choose).mean()
 
 
 @torch.no_grad()
