@@ -1,6 +1,7 @@
 import pycatan
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 def get_board_logits_mask(num_players):
     # Rustから (W, H, C) のnumpy arrayをもらう
@@ -66,6 +67,15 @@ def compile_with_tensorrt(model, device, board_shape, flat_dim, target_batch_siz
     _ = trt_ts_module(warmup_board, warmup_flat)
 
     return trt_ts_module
+
+def trade_distill_loss(trade_logits, trade_masks, targets, min_val=-1e9):
+    """HTA の提案の頭の学習：先読みが選んだ交換 targets [N] をお手本にした交差エントロピー（合法な交換だけ）。
+
+    ロジットは先に float32 にする。--precision fp16 では autocast の中で fp16 になっていて、min_val（−1e9）が
+    入らずエラーで止まる（本家の bf16 と、fp32 では値は変わらない。2026-12-26）
+    """
+    return F.cross_entropy(trade_logits.float().masked_fill(~trade_masks.bool(), min_val), targets)
+
 
 class TradeDecisionHandler:
     def __init__(self, config, device, use_amp=False, use_gumbel_sampling=True, amp_dtype=torch.bfloat16):

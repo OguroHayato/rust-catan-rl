@@ -35,6 +35,7 @@ from pycatan.train import CatanXDimModel, TradeExpectorNet, CatanXDimModel_Simpl
 from pycatan.train.two_stage import flat_policy_logits, logits_l2, policy_entropy, trade_spread
 from pycatan.train.gt_model import CatanGTPolicy
 from pycatan.utils import load_args, save_args 
+from pycatan.train.utils import trade_distill_loss
 from pycatan.train.precision import Precision, PRECISIONS
 from pycatan.train.run_info import save_run_info
 from pycatan.train.monitor import Reporter, MonitorImpl
@@ -1451,9 +1452,7 @@ class Learner:
                             active_logits = trade_logits[is_trade]
                             active_masks = b_trade_masks[is_trade]
                             active_targets = (b_raw_actions[is_trade] - SUPPOSE_TRADE_ID) // self.num_opponents
-                            masked_trade_logits = active_logits.masked_fill(~active_masks.bool(), min_val)
-
-                            loss_trade_distill = F.cross_entropy(masked_trade_logits, active_targets)
+                            loss_trade_distill = trade_distill_loss(active_logits, active_masks, active_targets)
                         else:
                             loss_trade_distill = 0.0
 
